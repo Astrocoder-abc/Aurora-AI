@@ -16,7 +16,8 @@ from jarvis_ui.boot_sequence import BootSequence
 
 # Imported by load_modules() on a worker thread while the splash plays.
 cv2 = Hologram = VoiceAssistant = NullVoice = FaceID = BackgroundTracker = None
-system_control = addons = dashboard_modes = system_monitor = task_engine = self_diagnostics = procedural_construction = None
+ambient_intelligence = None
+system_control = addons = dashboard_modes = system_monitor = task_engine = self_diagnostics = procedural_construction = construction_generator = None
 
 GESTURE_TO_STATE = {"open_palm": "listening", "fist": "speaking"}
 SNAPSHOT_DIR = "snapshots"
@@ -79,6 +80,8 @@ def load_modules(splash, state):
     """Worker thread: heavy imports, hand tracker, face recognition and voice, reported to the splash log."""
     global cv2, Hologram, VoiceAssistant, NullVoice, FaceID, BackgroundTracker
     global system_control, addons, dashboard_modes, system_monitor, task_engine, self_diagnostics, procedural_construction
+    global construction_generator
+    global ambient_intelligence
     try:
         splash.note("loading core libraries")
         import cv2
@@ -86,6 +89,8 @@ def load_modules(splash, state):
         from jarvis_ui.voice_assistant import VoiceAssistant, NullVoice
         from jarvis_ui.face_id import FaceID
         from jarvis_ui import system_control, addons, dashboard_modes, system_monitor, task_engine, self_diagnostics, procedural_construction
+        from jarvis_ui import construction_generator
+        from jarvis_ui import ambient_intelligence
         from jarvis_ui.hand_tracker import BackgroundTracker
         log = state["log"] = BootLog()
         splash.note("loading gesture tracking engine")
@@ -113,20 +118,23 @@ def main():
     hologram = Hologram()                   # the main window opens only now
     state["log"].attach(hologram.log_event)
     attach_voice(voice, face_id, hologram)
+    face_id.load_models_async()             # deep recognition + expression models (downloads once)
     drawer = addons.GestureDrawer(hologram, speak=voice.speak_now, on_log=hologram.log_event)
     hologram.drawer, voice.drawer = drawer, drawer
     addons.install(hologram, drawer)
     procedural_construction.install(hologram)
+    construction_generator.install(hologram, voice)
     dashboard_modes.install(hologram, voice)
     system_monitor.start(hologram, voice)
     governor = system_monitor.PerformanceGovernor(hologram, tracker, voice)
     governor.start()
     task_engine.install(hologram, voice)
     self_diagnostics.install(hologram, voice)
+    ambient_intelligence.install(hologram, voice)    # after task_engine/self_diagnostics: it wraps their hooks
 
     last_debug_frame, prev_time, frame_i = None, time.time(), 0
     volume_prev_pitch = None
-    faces, last_check, last_seen, last_dbg, recognized = [], 0.0, 0.0, 0.0, None
+    faces, last_check, last_seen, last_dbg, recognized = [], 0.0, {}, 0.0, set()
 
     try:
         while True:
@@ -146,9 +154,10 @@ def main():
                 raw = getattr(tracker, "raw_frame", None)
                 voice.latest_frame = raw if raw is not None else debug_frame
                 frame_i += 1
-                gray = cv2.cvtColor(debug_frame, cv2.COLOR_BGR2GRAY)
+                src = voice.latest_frame
+                gray = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
                 if frame_i % governor.detect_every == 0 or face_id.enrolling:
-                    faces = face_id.detect_faces(gray)
+                    faces = face_id.detect_faces(gray, src)
 
                 if hologram.mode == "telemetry":
                     reader = getattr(voice, "active_reader", voice.telemetry)
@@ -164,7 +173,7 @@ def main():
                         hologram.log_event("FACE: enrollment unavailable")
                         voice.speak_now("Face recognition isn't available on this system. Say 'check face recognition' for details.")
                 if face_id.enrolling:
-                    res = face_id.feed_enrollment(gray, faces)
+                    res = face_id.feed_enrollment(gray, faces, src)
                     if res:
                         ok, name, msg = res
                         hologram.log_event(f"FACE: enrollment {'ok' if ok else 'failed'}")
@@ -172,21 +181,23 @@ def main():
                 # ---- recognition (throttled) ----
                 elif faces and now - last_check > governor.recognition_interval:
                     last_check = now
-                    name, dist = face_id.recognize(gray, faces[0])
-                    if name:
-                        last_seen = now
-                        if name != recognized:
-                            recognized = name
-                            idx = face_id.get_theme_index(name)
-                            if idx is not None:
-                                hologram.set_theme_index(idx)
-                            hologram.log_event(f"FACE: recognized {name}")
-                            voice.speak_now(f"Welcome back, {name}.")
-                    elif dist is not None and face_id.people and now - last_dbg > 5:
-                        last_dbg = now
-                        hologram.log_event(f"FACE: no match (distance {dist:.0f}, limit {face_id.threshold:.0f})")
-                if recognized and now - last_seen > FORGET_AFTER:
-                    recognized = None
+                    for box in faces[:3]:
+                        name, dist = face_id.recognize(gray, box, src)
+                        if name:
+                            last_seen[name] = now
+                            if name not in recognized:
+                                recognized.add(name)
+                                idx = face_id.get_theme_index(name)
+                                if idx is not None and len(recognized) == 1:
+                                    hologram.set_theme_index(idx)
+                                hologram.log_event(f"FACE: recognized {name}")
+                                voice.speak_now(f"Welcome back, {name}.")
+                        elif dist is not None and face_id.people and now - last_dbg > 5:
+                            last_dbg = now
+                            hologram.log_event(f"FACE: no match (distance {dist:.0f}, limit {face_id.limit:.0f})")
+                for gone in [n for n in recognized if now - last_seen.get(n, 0.0) > FORGET_AFTER]:
+                    recognized.discard(gone)
+                face_id.observe(src)                # expression + blink analysis (self-throttled)
 
             if result.detected:
                 p = result.hands[0]
@@ -262,6 +273,8 @@ def main():
                    if hologram.selected_index is not None else "No orbit selected (point to select)")
             hud = [f"Zoom {hologram.zoom:.2f}  FPS {hologram._fps:.0f}", sel, f"Voice: {'ready' if voice.enabled else 'off'}"]
             hud += [f"H{i + 1} ({h.handedness[:1]}): {h.gesture} x{h.finger_count}" for i, h in enumerate(result.hands)]
+            if face_id.emotion.active:
+                hud.append(f"Mood: {face_id.emotion.label} {face_id.emotion.confidence * 100:.0f}%")
             hologram.set_hud_lines(hud)
 
             hologram.render(pinch_amount=pinch_pulse)

@@ -36,6 +36,15 @@ Hook (same pattern as addons.install for the heart): Hologram._draw_shape is wra
 gestures all apply unchanged. Part colour is deliberately not part of the schema: the active layer sets it.
 Model names are NOT added to hologram.SHAPES, so the generic "show <shape>" voice matcher cannot trigger them.
 
+Stage 5 (all optional, so Stage 1-4 models behave as before):
+  parent   name of another part; pos/rot are then relative to it (a parent's size never scales its children)
+  group    component group used for isolation ("suspension")
+  material one of MATERIALS; tints the layer colour. info: short note about the component and what it connects to
+  anim     {"type": spin|orbit|pulse|slide, "axis": x|y|z, "speed", "amount", "phase"}
+  mesh     line segments in -1..1 (prim "mesh", used by the asset importer)
+  Model.info is a ModelInfo (category, fidelity, source, summary) shown as an on-screen accuracy badge.
+  ConstructionEditor view state (isolate/hide/explode/labels/inspection/animation) is not part of the undo history.
+
 Threading: only draw_construction / draw_model issue OpenGL calls, and they run from Hologram.render().
 The editor only changes Python state (guarded by its own lock). install() wraps Hologram.render so each frame runs
 under hologram._construction_lock, and load_construction changes mode/shape_name/assemble flag/materialize start under
@@ -43,9 +52,9 @@ that same lock: a frame therefore never sees a half-applied construction load, a
 simply waits at most one frame. Lock order is always construction lock -> editor lock. Other loaders
 (load_shape, load_atom, ...) are unchanged and keep Aurora's existing behaviour.
 
-Part fields (units match the other shape models, roughly +-1.5 across; y is up):
+Core part fields (units match the other shape models, roughly +-1.5 across; y is up):
   name   unique, letters/digits/space/_/-, up to 32 characters
-  prim   box | sphere | cylinder | pyramid
+  prim   box | sphere | cylinder | pyramid | ring | mesh
   pos    (x, y, z) centre, each within +-2.0
   size   full extents (x, y, z) in 0.02..2.5, or one number for a uniform size
   rot    optional (x, y, z) degrees, applied z then y then x, wrapped to -180..180
@@ -58,14 +67,30 @@ import re
 import threading
 import contextlib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _with
 
-from OpenGL.GL import (GL_CURRENT_BIT, GL_CURRENT_COLOR, GL_LINE_BIT, GL_LINE_WIDTH, glCallList, glColor4f,
-                       glDeleteLists, glGetFloatv, glLineWidth, glPopAttrib, glPopMatrix, glPushAttrib, glPushMatrix,
-                       glRotatef, glScalef, glTranslatef)
+from OpenGL.GL import (GL_CURRENT_BIT, GL_CURRENT_COLOR, GL_LINE_BIT, GL_LINE_WIDTH, GL_LINES, GL_MODELVIEW_MATRIX,
+                       GL_PROJECTION_MATRIX, GL_VIEWPORT, glBegin, glCallList, glColor4f, glDeleteLists, glEnd,
+                       glGetDoublev, glGetFloatv, glGetIntegerv, glLineWidth, glPopAttrib, glPopMatrix, glPushAttrib,
+                       glPushMatrix, glRotatef, glScalef, glTranslatef, glVertex3f)
+from OpenGL.GLU import gluProject
 
 PRIMITIVES = ("box", "sphere", "cylinder", "pyramid")
-MAX_PARTS = 64
+EXTRA_PRIMITIVES = ("ring", "mesh")   # Stage 5: torus outline and imported line geometry
+MAX_PARTS = 128
+MAX_DEPTH = 6                # parent chain length
+MAX_SEGMENTS = 8000          # imported line segments per model
+ANIMATIONS = ("spin", "orbit", "pulse", "slide")
+# name: (tint rgb, alpha multiplier). Parts without a material keep the layer colour exactly.
+MATERIALS = {"metal": ((0.75, 0.82, 0.92), 1.0), "gold": ((1.0, 0.78, 0.3), 1.0), "energy": ((1.0, 0.5, 0.15), 1.0),
+             "coolant": ((0.2, 0.6, 1.0), 1.0), "glass": ((0.6, 0.9, 1.0), 0.45), "red": ((1.0, 0.28, 0.28), 1.0),
+             "blue": ((0.35, 0.5, 1.0), 1.0), "green": ((0.3, 0.95, 0.45), 1.0), "white": ((0.95, 0.95, 0.95), 1.0),
+             "dark": ((0.55, 0.6, 0.7), 0.7), "rock": ((0.85, 0.52, 0.35), 1.0)}
+FIDELITY = {"reference": "REFERENCE DATA - simplified display", "illustrative": "ILLUSTRATIVE - not to scale",
+            "ai": "AI-GENERATED - unverified illustration", "imported": "IMPORTED ASSET - accuracy not verified"}
+FLY_SECONDS = 0.8            # cinematic assembly: time for one part to fly into place
+EXPLODE_SECONDS = 0.8
+EXPLODE_SPREAD = 0.75
 MAX_USER_MODELS = 32         # registered models beyond the built-ins
 MAX_EXTENT = 2.4             # whole-model limit per axis from the origin (fog and zoom headroom)
 MAX_POS, MIN_SIZE, MAX_SIZE, MAX_ROT, MAX_DELAY = 2.0, 0.02, 2.5, 720.0, 10.0
@@ -76,7 +101,8 @@ MAX_UNDO = 50                # undo steps kept per edited model
 MAX_MODEL_OFFSET = 2.0       # whole-model move limit per axis
 MIN_MODEL_SCALE, MAX_MODEL_SCALE = 0.25, 2.0
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,31}")
-_KEYS = {"name", "prim", "pos", "size", "rot", "delay"}
+_EXTRA_KEYS = ("parent", "group", "material", "info", "anim", "mesh")
+_KEYS = {"name", "prim", "pos", "size", "rot", "delay", *_EXTRA_KEYS}
 
 
 class PartError(ValueError):
@@ -98,6 +124,59 @@ def _vec(value, label, lo, hi):
     return tuple(_num(v, f"{label}[{i}]", lo, hi) for i, v in enumerate(value))
 
 
+def _text(value, label, limit):
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 for c in value):
+        raise PartError(f"{label} must be text of at most {limit} characters")
+    return value.strip()
+
+
+def _anim(value, label):
+    """-> () or (type, axis index, speed, amount, phase)."""
+    if not value:
+        return ()
+    if isinstance(value, tuple) and len(value) == 5:
+        value = dict(zip(("type", "axis", "speed", "amount", "phase"), value))
+        value["axis"] = "xyz"[value["axis"]] if value["axis"] in (0, 1, 2) else value["axis"]
+    if not isinstance(value, dict) or set(value) - {"type", "axis", "speed", "amount", "phase"}:
+        raise PartError(f"{label} must be a dict with type, axis, speed, amount, phase")
+    if value.get("type") not in ANIMATIONS or value.get("axis", "y") not in ("x", "y", "z"):
+        raise PartError(f"{label}: type must be one of {', '.join(ANIMATIONS)} and axis x, y or z")
+    return (value["type"], "xyz".index(value.get("axis", "y")), _num(value.get("speed", 45.0), f"{label}.speed", -720, 720),
+            _num(value.get("amount", 0.1), f"{label}.amount", 0.0, 1.0), _num(value.get("phase", 0.0), f"{label}.phase", -360, 360))
+
+
+def _mesh(value, label):
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= MAX_SEGMENTS:
+        raise PartError(f"{label} needs 1 to {MAX_SEGMENTS} line segments")
+    out = []
+    for seg in value:
+        if not isinstance(seg, (list, tuple)) or len(seg) != 2:
+            raise PartError(f"{label}: each segment needs two points")
+        out.append((_vec(seg[0], label, -1.001, 1.001), _vec(seg[1], label, -1.001, 1.001)))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    category: str = ""
+    fidelity: str = "illustrative"
+    source: str = ""
+    summary: str = ""
+
+    @classmethod
+    def from_dict(cls, raw):
+        if isinstance(raw, cls):
+            raw = raw.__dict__
+        if not isinstance(raw, dict) or set(raw) - {"category", "fidelity", "source", "summary"}:
+            raise PartError("model info accepts category, fidelity, source and summary")
+        if raw.get("fidelity", "illustrative") not in FIDELITY:
+            raise PartError(f"fidelity must be one of {', '.join(FIDELITY)}")
+        return cls(_text(raw.get("category"), "category", 40), raw.get("fidelity", "illustrative"),
+                   _text(raw.get("source"), "source", 160), _text(raw.get("summary"), "summary", 300))
+
+
 @dataclass(frozen=True)
 class Part:
     name: str
@@ -106,6 +185,12 @@ class Part:
     size: tuple
     rot: tuple = (0.0, 0.0, 0.0)
     delay: float = 0.0
+    parent: str = ""
+    group: str = ""
+    material: str = ""
+    info: str = ""
+    anim: tuple = ()
+    mesh: tuple = ()
 
     @classmethod
     def from_dict(cls, raw):
@@ -117,18 +202,27 @@ class Part:
         name = raw["name"]
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise PartError(f"bad part name {name!r}")
-        if raw["prim"] not in PRIMITIVES:
-            raise PartError(f"{name}: primitive must be one of {', '.join(PRIMITIVES)}")
+        if raw["prim"] not in PRIMITIVES + EXTRA_PRIMITIVES:
+            raise PartError(f"{name}: primitive must be one of {', '.join(PRIMITIVES + EXTRA_PRIMITIVES)}")
         size = raw["size"]
         size = (_num(size, f"{name}.size", MIN_SIZE, MAX_SIZE),) * 3 if isinstance(size, numbers.Real) \
             else _vec(size, f"{name}.size", MIN_SIZE, MAX_SIZE)
         rot = tuple(((r + 180.0) % 360.0) - 180.0 for r in _vec(raw.get("rot", (0, 0, 0)), f"{name}.rot", -MAX_ROT, MAX_ROT))
+        material = _text(raw.get("material"), f"{name}.material", 16)
+        if material and material not in MATERIALS:
+            raise PartError(f"{name}: material must be one of {', '.join(MATERIALS)}")
+        if (raw["prim"] == "mesh") != bool(raw.get("mesh")):
+            raise PartError(f"{name}: mesh data is required for, and only allowed on, mesh parts")
         return cls(name, raw["prim"], _vec(raw["pos"], f"{name}.pos", -MAX_POS, MAX_POS), size, rot,
-                   _num(raw.get("delay", 0.0), f"{name}.delay", 0.0, MAX_DELAY))
-
+                   _num(raw.get("delay", 0.0), f"{name}.delay", 0.0, MAX_DELAY),
+                   _text(raw.get("parent"), f"{name}.parent", 32), _text(raw.get("group"), f"{name}.group", 32), material,
+                   _text(raw.get("info"), f"{name}.info", 200), _anim(raw.get("anim"), f"{name}.anim"),
+                   _mesh(raw["mesh"], f"{name}.mesh") if raw.get("mesh") else ())
 
     def as_dict(self):
-        return {"name": self.name, "prim": self.prim, "pos": self.pos, "size": self.size, "rot": self.rot, "delay": self.delay}
+        d = {"name": self.name, "prim": self.prim, "pos": self.pos, "size": self.size, "rot": self.rot, "delay": self.delay}
+        d.update({k: getattr(self, k) for k in _EXTRA_KEYS if getattr(self, k)})
+        return d
 
 
 _UID = itertools.count(1)
@@ -139,6 +233,7 @@ class Model:
     name: str
     parts: tuple
     uid: int = field(default_factory=lambda: next(_UID), compare=False, repr=False)   # display-list cache id
+    info: ModelInfo = None
 
     @property
     def duration(self):
@@ -156,19 +251,71 @@ def _rotate(v, rot):
     return x, y, z
 
 
+def _memo(model, key, make):
+    """Per-Model cache for derived geometry (Models are immutable, so it never goes stale)."""
+    value = model.__dict__.get(key)
+    if value is None:
+        value = make()
+        object.__setattr__(model, key, value)
+    return value
+
+
+def lineage(model, part):
+    """[part, parent, grandparent, ...]. Models are validated, so the chain is acyclic and bounded."""
+    by_name = _memo(model, "_by_name", lambda: {p.name.lower(): p for p in model.parts})
+    chain = [part]
+    while chain[-1].parent:
+        chain.append(by_name[chain[-1].parent.lower()])
+    return chain
+
+
+def descendants(model, keys):
+    """Lowercase names in `keys` plus everything parented (directly or indirectly) under them."""
+    keys = {k.lower() for k in keys}
+    return {p.name.lower() for p in model.parts if any(a.name.lower() in keys for a in lineage(model, p))}
+
+
+def _to_world(v, chain):
+    """Maps a point from the local (unscaled) frame of chain[0] to model space."""
+    for node in chain:
+        r = _rotate(v, node.rot)
+        v = tuple(r[i] + node.pos[i] for i in range(3))
+    return v
+
+
+def world_centers(model):
+    return _memo(model, "_centers", lambda: {p.name.lower(): _to_world((0.0, 0.0, 0.0), lineage(model, p))
+                                             for p in model.parts})
+
+
 def model_bounds(model):
     """((min x, y, z), (max x, y, z)). Conservative: uses each part's rotated bounding box."""
     pts = []
     for p in model.parts:
+        chain = lineage(model, p)
         for sx in (-0.5, 0.5):
             for sy in (-0.5, 0.5):
                 for sz in (-0.5, 0.5):
-                    r = _rotate((sx * p.size[0], sy * p.size[1], sz * p.size[2]), p.rot)
-                    pts.append(tuple(r[i] + p.pos[i] for i in range(3)))
+                    pts.append(_to_world((sx * p.size[0], sy * p.size[1], sz * p.size[2]), chain))
     return tuple(min(q[i] for q in pts) for i in range(3)), tuple(max(q[i] for q in pts) for i in range(3))
 
 
-def build_model(name, raw_parts, stagger=None):
+def _check_hierarchy(parts):
+    by_name = {p.name.lower(): p for p in parts}
+    for p in parts:
+        node, depth = p, 1
+        while node.parent:
+            node = by_name.get(node.parent.lower())
+            depth += 1
+            if node is None:
+                raise PartError(f"{p.name}: unknown parent")
+            if depth > MAX_DEPTH:
+                raise PartError(f"{p.name}: parent chain is cyclic or deeper than {MAX_DEPTH}")
+    if sum(len(p.mesh) for p in parts) > MAX_SEGMENTS:
+        raise PartError(f"a model may have at most {MAX_SEGMENTS} imported line segments")
+
+
+def build_model(name, raw_parts, stagger=None, info=None):
     """Validates a list of part dicts. Raises PartError; never returns a partly valid model.
     stagger (seconds) gives every part that has no explicit delay a delay of index * stagger (sequential assembly)."""
     if not isinstance(name, str) or not _NAME.fullmatch(name):
@@ -177,11 +324,13 @@ def build_model(name, raw_parts, stagger=None):
         raise PartError(f"a model needs 1 to {MAX_PARTS} parts")
     if stagger is not None:
         step = _num(stagger, "stagger", 0.0, 1.0)
-        raw_parts = [dict(p, delay=i * step) if isinstance(p, dict) and "delay" not in p else p for i, p in enumerate(raw_parts)]
+        raw_parts = [dict(p, delay=i * step) if isinstance(p, dict) and "delay" not in p else p
+                     for i, p in enumerate(raw_parts)]
     parts = tuple(Part.from_dict(p) for p in raw_parts)
     if len({p.name.lower() for p in parts}) != len(parts):
         raise PartError("part names must be unique")
-    model = Model(name.lower(), parts)
+    _check_hierarchy(parts)
+    model = Model(name.lower(), parts, info=None if info is None else ModelInfo.from_dict(info))
     reach = max(abs(v) for corner in model_bounds(model) for v in corner)
     if reach > MAX_EXTENT:
         raise PartError(f"model extends {reach:.2f} units from the origin (limit {MAX_EXTENT:g})")
@@ -301,7 +450,7 @@ def register_model(model, replace=False):
     A different model under an existing name raises PartError unless replace=True; built-ins are never replaced."""
     if not isinstance(model, Model):
         raise PartError("register_model needs a Model (use define_model for part dicts)")
-    canonical = build_model(model.name, [p.as_dict() for p in model.parts])        # re-validates hand-built Models
+    canonical = build_model(model.name, [p.as_dict() for p in model.parts], info=model.info)        # re-validates hand-built Models
     with _LOCK:
         existing = MODELS.get(canonical.name)
         if existing is not None:
@@ -323,10 +472,10 @@ def define_model(name, raw_parts, stagger=None, replace=False):
 
 
 def model_from_dict(spec):
-    """Validates {"name": str, "parts": [part dicts], "stagger": optional seconds} without registering it."""
-    if not isinstance(spec, dict) or set(spec) - {"name", "parts", "stagger"} or not {"name", "parts"} <= set(spec):
-        raise PartError('a model dict needs "name" and "parts" (optional "stagger") and nothing else')
-    return build_model(spec["name"], spec["parts"], spec.get("stagger"))
+    """Validates {"name": str, "parts": [part dicts], optional "stagger" and "info"} without registering it."""
+    if not isinstance(spec, dict) or set(spec) - {"name", "parts", "stagger", "info"} or not {"name", "parts"} <= set(spec):
+        raise PartError('a model dict needs "name" and "parts" (optional "stagger", "info") and nothing else')
+    return build_model(spec["name"], spec["parts"], spec.get("stagger"), spec.get("info"))
 
 
 def register_model_dict(spec, replace=False):
@@ -395,6 +544,16 @@ class _Edit:
         return self.pos == (0.0, 0.0, 0.0) and self.rot == (0.0, 0.0, 0.0) and self.scale == 1.0
 
 
+_VIEW = {"hidden": frozenset(), "isolated": frozenset(), "explode": (0.0, 0.0, 0.0), "labels": False,
+         "inspect": None, "paused_at": None, "anim_lag": 0.0}
+
+
+def explode_amount(view, now):
+    """Current 0..1 explode factor of an eased transition; a pure function of time."""
+    start, target, since = view["explode"]
+    return start + (target - start) * _ease((now - since) / EXPLODE_SECONDS)
+
+
 class ConstructionEditor:
     """Selection, part editing, model transform and undo for the construction model currently on the hologram.
     The registered Model objects are never mutated; edits replace the working Model with a new validated one."""
@@ -405,6 +564,7 @@ class ConstructionEditor:
         self._edits = {}                  # model name -> _Edit
         self._sel = None                  # (model name, lowercase part name, display epoch)
         self.last_error = ""
+        self._view_owner, self._view_state = None, dict(_VIEW)
 
     # ---- state ----------------------------------------------------------------------------------
     def _active(self):
@@ -469,6 +629,7 @@ class ConstructionEditor:
         """Called by load_construction: new display means no selection, and (by default) a fresh, unedited model."""
         with self._lock:
             self._sel = None
+            self._view_owner = None
             for stale in [n for n in self._edits if n not in MODELS]:
                 del self._edits[stale]
             if not keep_edits:
@@ -521,6 +682,82 @@ class ConstructionEditor:
         with self._lock:
             name = self._validate()
             return [p.name for p in self.model_for(name).parts] if name else []
+
+    # ---- view state: visibility, explode, labels, inspection, animation (not part of undo history) ----
+    def view_for(self, name):
+        """The view of the current display of `name`. A new display or model always starts clean."""
+        with self._lock:
+            owner = (name, self._epoch())
+            if self._view_owner != owner:
+                self._view_owner, self._view_state = owner, dict(_VIEW)
+            return self._view_state
+
+    def _set_view(self, change):
+        def go(name):
+            view = self.view_for(name)
+            new = dict(view, **change(self.model_for(name), view))
+            if new == view:
+                return self._fail("no change")
+            self._view_state = new
+            return True
+        return self._do(go)
+
+    def _keys(self, model, names):
+        keys = {n.lower() for n in names if isinstance(n, str)}
+        if not keys or not keys <= {p.name.lower() for p in model.parts}:
+            raise PartError("unknown component")
+        return descendants(model, keys)
+
+    def isolate(self, names):
+        def change(model, view):
+            keys = frozenset(self._keys(model, names))
+            return {"isolated": keys, "hidden": view["hidden"] - keys}
+        return self._set_view(change)
+
+    def set_hidden(self, names, hidden=True):
+        def change(model, view):
+            keys = self._keys(model, names)
+            return {"hidden": view["hidden"] | keys if hidden else view["hidden"] - keys}
+        return self._set_view(change)
+
+    def show_all(self):
+        return self._set_view(lambda m, v: {"hidden": frozenset(), "isolated": frozenset()})
+
+    def explode(self, amount=1.0):
+        def change(model, view):
+            target = _clamp(float(amount), 0.0, 1.0)
+            if view["explode"][1] == target:
+                return {}
+            now = self.h.elapsed
+            return {"explode": (explode_amount(view, now), target, now)}
+        return self._set_view(change)
+
+    def set_labels(self, on):
+        return self._set_view(lambda m, v: {"labels": bool(on)})
+
+    def set_inspection(self, on):
+        return self._set_view(lambda m, v: {"inspect": (v["inspect"] if v["inspect"] is not None else self.h.elapsed) if on else None})
+
+    def set_animation(self, playing):
+        def change(model, view):
+            if playing == (view["paused_at"] is None):
+                return {}
+            now = self.h.elapsed
+            return ({"paused_at": None, "anim_lag": view["anim_lag"] + now - view["paused_at"]} if playing
+                    else {"paused_at": now})
+        return self._set_view(change)
+
+    def restore_assembly(self):
+        """Shows every component, collapses the exploded view, stops inspection and restores the original parts
+        and transform (the part restore is undoable)."""
+        def go(name):
+            view = self.view_for(name)
+            changed = self._set_view(lambda m, v: {"hidden": frozenset(), "isolated": frozenset(), "inspect": None})
+            changed = self.explode(0.0) or changed
+            changed = (self._edit_for(name) is not None and self.reset()) or changed
+            self.last_error = ""
+            return changed or self._fail("no change")
+        return self._do(go)
 
     # ---- part selection ---------------------------------------------------------------------------
     def select_part(self, name):
@@ -587,32 +824,34 @@ class ConstructionEditor:
         return self._do(lambda name: self._commit(name, pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0), scale=1.0))
 
     # ---- selected-part editing ----------------------------------------------------------------------
-    def _edit_part(self, change):
+    def _edit_part(self, change, names=None):
         def go(name):
-            if self._sel is None:
+            if names is None and self._sel is None:
                 return self._fail("no part selected")
             e = self._edit_for(name, True)
             raw = [p.as_dict() for p in e.model.parts]
-            i = next(i for i, p in enumerate(raw) if p["name"].lower() == self._sel[1])
-            raw[i] = change(raw[i])
-            return self._commit(name, model=build_model(name, raw))      # shared validator incl. whole-model extent
+            keys = {self._sel[1]} if names is None else {n.lower() for n in names}
+            if not keys or not keys <= {p["name"].lower() for p in raw}:
+                return self._fail("unknown component")
+            raw = [change(p) if p["name"].lower() in keys else p for p in raw]
+            return self._commit(name, model=build_model(name, raw, info=e.model.info))   # shared validator
         return self._do(go)
 
-    def move_part(self, dx=0.0, dy=0.0, dz=0.0, absolute=False):
+    def move_part(self, dx=0.0, dy=0.0, dz=0.0, absolute=False, names=None):
         def change(p):
             d = _triple(dx, dy, dz, "move")
             base = (0.0, 0.0, 0.0) if absolute else p["pos"]
             return dict(p, pos=tuple(_clamp(b + v, -MAX_POS, MAX_POS) for b, v in zip(base, d)))
-        return self._edit_part(change)
+        return self._edit_part(change, names)
 
-    def rotate_part(self, dx=0.0, dy=0.0, dz=0.0, absolute=False):
+    def rotate_part(self, dx=0.0, dy=0.0, dz=0.0, absolute=False, names=None):
         def change(p):
             d = _triple(dx, dy, dz, "rotate")
             base = (0.0, 0.0, 0.0) if absolute else p["rot"]
             return dict(p, rot=tuple(_wrap(b + v) for b, v in zip(base, d)))
-        return self._edit_part(change)
+        return self._edit_part(change, names)
 
-    def resize_part(self, factor):
+    def resize_part(self, factor, names=None):
         """factor: one positive number (uniform) or three (per axis); multiplies the current size, clamped to 0.02..2.5."""
         def change(p):
             f = (factor,) * 3 if isinstance(factor, numbers.Real) else tuple(factor) if isinstance(factor, (list, tuple)) and len(factor) == 3 else None
@@ -620,7 +859,7 @@ class ConstructionEditor:
                 raise PartError("resize needs a number or three numbers")
             f = tuple(_positive(v, "resize") for v in f)
             return dict(p, size=tuple(_clamp(s * v, MIN_SIZE, MAX_SIZE) for s, v in zip(p["size"], f)))
-        return self._edit_part(change)
+        return self._edit_part(change, names)
 
     # ---- history --------------------------------------------------------------------------------------
     def undo(self):
@@ -651,42 +890,178 @@ def _ease(x):
     return 1.0 - (1.0 - x) ** 3
 
 
-def _primitives(h):
+def _lines(segments):
+    glBegin(GL_LINES)
+    for a, b in segments:
+        glVertex3f(*a)
+        glVertex3f(*b)
+    glEnd()
+
+
+RING_RADIUS = 0.96           # a ring's centre line, as a share of its half width
+
+
+def _ring(h, segments):
+    """Two continuous circles in the xz plane joined by short struts (size y is the ring's height)."""
+    for y in (-1.0, 1.0):
+        glPushMatrix()
+        glTranslatef(0.0, y, 0.0)
+        glRotatef(90.0, 1, 0, 0)
+        h._draw_ring(RING_RADIUS, segments)
+        glPopMatrix()
+    spokes = [(RING_RADIUS * math.cos(k * math.pi / 4), RING_RADIUS * math.sin(k * math.pi / 4)) for k in range(8)]
+    _lines([((x, -1.0, z), (x, 1.0, z)) for x, z in spokes])
+
+
+def _flat_cylinder(h, sides):
+    """Unit cylinder with its end caps across the y axis (Hologram's own cylinder, kept for the built-in models,
+    draws them in the xy plane, which stretches long shafts into tall ellipses)."""
+    for y in (-1.0, 1.0):
+        glPushMatrix()
+        glTranslatef(0.0, y, 0.0)
+        glRotatef(90.0, 1, 0, 0)
+        h._draw_ring(1.0, sides)
+        glPopMatrix()
+    spokes = [(math.cos(k * math.pi / 4), math.sin(k * math.pi / 4)) for k in range(8)]
+    _lines([((x, -1.0, z), (x, 1.0, z)) for x, z in spokes])
+
+
+def _primitives(h, flat=False):
     """Unit-sized primitives from Hologram. Each spans -1..1 on every axis, so scaling by size/2 gives the full extent."""
+    low = getattr(h, "_construction_low", False) is True
+    lat, lon, seg, sides = (2, 3, 16, 10) if low else (3, 4, 24, 16)
     return {"box": lambda: h._draw_wireframe_cube(1.0),
-            "sphere": lambda: h._draw_wireframe_sphere(1.0, lat_count=3, lon_count=4, segments=24),
-            "cylinder": lambda: h._draw_wireframe_cylinder(1.0, 2.0, 16),
-            "pyramid": lambda: h._draw_wireframe_pyramid(1.0)}
+            "sphere": lambda: h._draw_wireframe_sphere(1.0, lat_count=lat, lon_count=lon, segments=seg),
+            "cylinder": (lambda: _flat_cylinder(h, sides)) if flat else
+                        (lambda: h._draw_wireframe_cylinder(1.0, 2.0, sides)),
+            "pyramid": lambda: h._draw_wireframe_pyramid(1.0),
+            "ring": lambda: _ring(h, seg * 2)}
 
 
-def _draw_part(prims, p, growth):
+def _apply_rotation(rot):
+    for angle, axis in ((rot[2], (0, 0, 1)), (rot[1], (0, 1, 0)), (rot[0], (1, 0, 0))):
+        if angle:
+            glRotatef(angle, *axis)
+
+
+def _animated(p, at):
+    """(position, extra spin (degrees, axis) or None, scale multiplier) of part p at animation time `at`."""
+    pos, spin, pulse = p.pos, None, 1.0
+    if p.anim and at is not None:
+        kind, axis, speed, amount, phase = p.anim
+        wave = math.sin(2 * math.pi * speed / 360.0 * at + math.radians(phase))
+        if kind == "spin":
+            spin = ((speed * at + phase) % 360.0, tuple(int(i == axis) for i in range(3)))
+        elif kind == "orbit":
+            pos = _rotate(pos, tuple((speed * at) % 360.0 if i == axis else 0.0 for i in range(3)))
+        elif kind == "slide":                                # speed is degrees/second of the cycle
+            pos = tuple(v + (amount * wave if i == axis else 0.0) for i, v in enumerate(pos))
+        else:
+            pulse = 1.0 + amount * wave
+    return pos, spin, pulse
+
+
+def _draw_part(prims, p, growth, chain=(), offset=None, at=None, geometry=None):
+    """chain = ancestors (nearest first); offset = model-space displacement (assembly or exploded view)."""
     glPushMatrix()
     try:
-        glTranslatef(*p.pos)
-        for angle, axis in ((p.rot[2], (0, 0, 1)), (p.rot[1], (0, 1, 0)), (p.rot[0], (1, 0, 0))):
-            if angle:
-                glRotatef(angle, *axis)
-        glScalef(*(0.5 * s * growth for s in p.size))
-        prims[p.prim]()
+        if offset and any(offset):
+            glTranslatef(*offset)
+        for node in reversed(chain):
+            pos, spin, _ = _animated(node, at)
+            glTranslatef(*pos)
+            _apply_rotation(node.rot)
+            if spin:
+                glRotatef(spin[0], *spin[1])
+        pos, spin, pulse = _animated(p, at)
+        glTranslatef(*pos)
+        _apply_rotation(p.rot)
+        if spin:
+            glRotatef(spin[0], *spin[1])
+        glScalef(*(0.5 * s * growth * pulse for s in p.size))
+        if geometry is not None:
+            geometry()
+        elif p.prim == "mesh":
+            _lines(p.mesh)
+        else:
+            prims[p.prim]()
     finally:
         glPopMatrix()
 
 
-def draw_model(h, model, t=None):
-    """Draws a model with the current colour. t = seconds since assembly started; None = fully built."""
-    prims = _primitives(h)
-    for p in model.parts:
-        growth = 1.0 if t is None else _ease((t - p.delay) / GROW_SECONDS)
+def _material_color(base, material):
+    """Tints the active layer colour, keeping its brightness and alpha so ghosts and bloom still work."""
+    tint, alpha = MATERIALS[material]
+    level = max(base[:3])
+    return tuple(0.25 * base[i] + 0.75 * tint[i] * level for i in range(3)) + (base[3] * alpha,)
+
+
+def _layer_color():
+    try:
+        return tuple(float(v) for v in glGetFloatv(GL_CURRENT_COLOR)[:4])
+    except Exception:
+        return (0.3, 0.85, 1.0, 0.95)
+
+
+def assembly_duration(model, style="grow"):
+    return max(p.delay for p in model.parts) + (FLY_SECONDS if style == "cinematic" else GROW_SECONDS)
+
+
+def part_offsets(model, amount):
+    """Exploded-view displacement per lowercase part name: away from the model centre, proportional to distance."""
+    centers = world_centers(model)
+    mid = tuple(sum(c[i] for c in centers.values()) / len(centers) for i in range(3))
+    return {k: tuple((c[i] - mid[i]) * EXPLODE_SPREAD * amount for i in range(3)) for k, c in centers.items()}
+
+
+def _fly_offsets(model):
+    """Start displacement for cinematic assembly: each part arrives from outside along its own direction."""
+    out = {}
+    for i, (key, c) in enumerate(world_centers(model).items()):
+        length = math.sqrt(sum(v * v for v in c))
+        d = tuple(v / length for v in c) if length > 0.05 else (0.0, 1.0 if i % 2 else -1.0, 0.0)
+        out[key] = tuple(v * 1.4 for v in d)
+    return out
+
+
+def visible_parts(model, view):
+    if not view:
+        return model.parts
+    only, hidden = view["isolated"], view["hidden"]
+    return tuple(p for p in model.parts if p.name.lower() not in hidden and (not only or p.name.lower() in only))
+
+
+def draw_model(h, model, t=None, style="grow", offsets=None, at=None, parts=None, geometry=None):
+    """Draws a model with the current colour. t = seconds since assembly started; None = fully built.
+    geometry(part) may return a callable that replays cached unit geometry for that part."""
+    prims = _primitives(h, model.info is not None)
+    parts = model.parts if parts is None else parts
+    cinematic = t is not None and style == "cinematic"
+    fly = _fly_offsets(model) if cinematic else None
+    tinted = any(p.material for p in parts)
+    base = _layer_color() if tinted else None
+    for p in parts:
+        growth = 1.0 if t is None else _ease((t - p.delay) / (FLY_SECONDS if cinematic else GROW_SECONDS))
         if growth < MIN_GROWTH:
             continue
-        _draw_part(prims, p, growth)
+        key = p.name.lower()
+        offset = offsets.get(key) if offsets else None
+        if cinematic and growth < 1.0:
+            offset = tuple((offset[i] if offset else 0.0) + fly[key][i] * (1.0 - growth) for i in range(3))
+        if tinted:
+            glColor4f(*(_material_color(base, p.material) if p.material else base))
+        chain = lineage(model, p)[1:] if p.parent else ()
+        _draw_part(prims, p, growth, chain, offset, at, geometry(p) if geometry else None)
+    if tinted:
+        glColor4f(*base)
 
 
-def _evict_stale_lists(h, name, keep):
-    """Deletes display lists compiled for an older version of model `name` (render thread only)."""
+def _evict_stale_lists(h, name, uid):
+    """Deletes display lists of older versions of `name` and of unregistered models (render thread only)."""
     lists = getattr(h, "_gl_lists", None)
     if isinstance(lists, dict):
-        for k in [k for k in lists if isinstance(k, tuple) and len(k) == 3 and k[0] == "construction" and k[1] == name and k != keep]:
+        for k in [k for k in lists if isinstance(k, tuple) and len(k) >= 3 and k[0] == "construction"
+                  and ((k[1] == name and k[2] != uid) or k[1] not in MODELS)]:
             glDeleteLists(lists.pop(k), 1)
 
 
@@ -694,23 +1069,64 @@ def _assembly_t(h):
     return h.elapsed - getattr(h, "_materialize_start", 0.0) - ASSEMBLY_DELAY
 
 
-def _draw_cached(h, name, model):
+def _anim_time(h, view):
+    if not view:
+        return h.elapsed
+    return (h.elapsed if view["paused_at"] is None else view["paused_at"]) - view["anim_lag"]
+
+
+def _draw_cached(h, name, model, view=None):
     """Pure function of h.elapsed. While assembling it draws directly; once complete (or when built instantly) it replays a
-    cached display list keyed by the model's uid, so replacing a model compiles a new list and frees the old one."""
+    cached display list keyed by the model's uid, so replacing a model compiles a new list and frees the old one.
+    Animated, exploded or partly hidden models are drawn per part, replaying cached unit primitives."""
     t = _assembly_t(h)
-    if getattr(h, "_construction_assemble", True) is not False and t < model.duration:
-        draw_model(h, model, t)
-        return
+    style = getattr(h, "_construction_style", "grow")
+    assembling = getattr(h, "_construction_assemble", True) is not False and t < assembly_duration(model, style)
+    parts = visible_parts(model, view)
+    amount = explode_amount(view, h.elapsed) if view else 0.0
+    animated = any(p.anim for p in model.parts)
+    at = _anim_time(h, view) if animated else None
     cached = getattr(h, "_cached_list", None)
-    if cached is None:
-        draw_model(h, model)
+    offsets = part_offsets(model, amount) if amount > 1e-3 else None
+    if assembling:
+        draw_model(h, model, t, style, offsets, at, parts)
         return
-    key = ("construction", name, model.uid)
-    fresh = key not in getattr(h, "_gl_lists", {key})
-    list_id = cached(key, lambda: draw_model(h, model))
-    if fresh:
-        _evict_stale_lists(h, name, key)
-    glCallList(list_id)
+    if cached is None:
+        draw_model(h, model, None, "grow", offsets, at, parts)
+        return
+    if animated or offsets or len(parts) != len(model.parts):
+        flat = model.info is not None
+        prims, low = _primitives(h, flat), getattr(h, "_construction_low", False) is True
+
+        def geometry(p):
+            if p.prim == "mesh":
+                key, build = ("construction", name, model.uid, "mesh", p.name), (lambda: _lines(p.mesh))
+            else:
+                key, build = ("construction_prim", p.prim, low, flat), prims[p.prim]
+            list_id = cached(key, build)                      # compiled outside the part's matrix, replayed inside it
+            return lambda: glCallList(list_id)
+        draw_model(h, model, None, "grow", offsets, at, parts, geometry)
+        return
+    # static model: one display list per material (colour is set outside the list so every layer can tint it)
+    materials = sorted({p.material for p in model.parts})
+    base = _layer_color() if materials != [""] else None
+    for material in materials:
+        key = ("construction", name, model.uid) + ((material,) if base else ())
+        fresh = key not in getattr(h, "_gl_lists", {key})
+        subset = tuple(p for p in model.parts if p.material == material)
+        list_id = cached(key, lambda: draw_model(h, model, parts=tuple(_plain(p) for p in subset)) if base
+                         else draw_model(h, model))
+        if fresh:
+            _evict_stale_lists(h, name, model.uid)
+        if base:
+            glColor4f(*(_material_color(base, material) if material else base))
+        glCallList(list_id)
+    if base:
+        glColor4f(*base)
+
+
+def _plain(p):
+    return _with(p, material="") if p.material else p
 
 
 def _layer_state():
@@ -721,14 +1137,17 @@ def _layer_state():
         return 0.95, 2.0
 
 
-def _draw_highlight(h, model, part_key):
+def _draw_highlight(h, model, part_key, view=None):
     """White pulsing outline over the selected part, drawn directly (never cached) so selection changes are free.
     It follows whichever layer Hologram._draw_shape_layers is drawing: the layer's alpha scales the highlight (faint on
     the ghost/bloom passes, crisp on the main pass) and its blend mode is inherited. Colour and line width are saved and
     restored with glPushAttrib/glPopAttrib, so later layers and the rest of the frame see exactly the state they set."""
     part = next((p for p in model.parts if p.name.lower() == part_key), None)
-    if part is None:
+    if part is None or part not in visible_parts(model, view):
         return
+    amount = explode_amount(view, h.elapsed) if view else 0.0
+    offset = part_offsets(model, amount)[part_key] if amount > 1e-3 else None
+    at = _anim_time(h, view) if any(p.anim for p in model.parts) else None
     t = _assembly_t(h)
     growth = _ease((t - part.delay) / GROW_SECONDS) if getattr(h, "_construction_assemble", True) is not False else 1.0
     if growth < MIN_GROWTH:
@@ -738,9 +1157,48 @@ def _draw_highlight(h, model, part_key):
     try:
         glColor4f(1.0, 1.0, 1.0, min(1.0, alpha * (0.75 + 0.25 * math.sin(h.elapsed * 6.0))))
         glLineWidth(width + 1.5)
-        _draw_part(_primitives(h), part, growth)
+        _draw_part(_primitives(h, model.info is not None), part, growth, lineage(model, part)[1:], offset, at)
     finally:
         glPopAttrib()
+
+
+MAX_LABELS = 14
+
+
+def label_targets(model, view, selected):
+    """Parts to label: all (capped) when labels are on, otherwise the isolated or selected parts of described models."""
+    parts = visible_parts(model, view)
+    if view and view["labels"]:
+        return parts[:MAX_LABELS]
+    if model.info is None:
+        return ()
+    isolated = bool(view and view["isolated"])
+    return tuple(p for p in parts if p.name.lower() == selected or isolated)[:MAX_LABELS]
+
+
+def _project_labels(h, model, view, selected):
+    """Screen positions for the label overlay. Runs on every layer; the crisp layer is drawn last and wins."""
+    targets = label_targets(model, view, selected)
+    if not targets:
+        h._construction_labels = []
+        return
+    amount = explode_amount(view, h.elapsed) if view else 0.0
+    offsets = part_offsets(model, amount)
+    at = _anim_time(h, view)
+    still = {p.name.lower(): p for p in model.parts}
+    out = []
+    try:
+        mv, proj, vp = glGetDoublev(GL_MODELVIEW_MATRIX), glGetDoublev(GL_PROJECTION_MATRIX), glGetIntegerv(GL_VIEWPORT)
+        for p in targets:
+            key = p.name.lower()
+            chain = [_with(n, pos=_animated(n, at)[0]) for n in lineage(model, still[key])]
+            c = tuple(a + b for a, b in zip(_to_world((0.0, 0.0, 0.0), chain), offsets[key]))
+            x, y, z = gluProject(*c, mv, proj, vp)
+            if 0 <= z <= 1:
+                out.append((x, h.height - y, p.name))
+    except Exception:
+        out = []
+    h._construction_labels = out
 
 
 def draw_construction(h, name):
@@ -751,27 +1209,50 @@ def draw_construction(h, name):
     model, xf, sel = ed.render_state(name) if ed else (MODELS.get(name), None, None)
     if model is None:
         return
-    if xf is not None:
-        pos, rot, scale = xf
+    view = ed.view_for(name) if ed else None
+    spin = (h.elapsed - view["inspect"]) * 25.0 % 360.0 if view and view["inspect"] is not None else None
+    shrink = 1.0 / (1.0 + 0.35 * explode_amount(view, h.elapsed)) if view else 1.0   # keeps exploded parts on screen
+    wrapped = xf is not None or spin is not None or shrink < 0.999
+    if wrapped:
         glPushMatrix()
-        glTranslatef(*pos)
-        for angle, axis in ((rot[2], (0, 0, 1)), (rot[1], (0, 1, 0)), (rot[0], (1, 0, 0))):
-            if angle:
-                glRotatef(angle, *axis)
-        glScalef(scale, scale, scale)
-    try:
-        _draw_cached(h, name, model)
-        if sel:
-            _draw_highlight(h, model, sel)
-    finally:
         if xf is not None:
+            pos, rot, scale = xf
+            glTranslatef(*pos)
+            _apply_rotation(rot)
+            glScalef(scale, scale, scale)
+        if spin is not None:
+            glRotatef(spin, 0, 1, 0)
+        if shrink < 0.999:
+            glScalef(shrink, shrink, shrink)
+    try:
+        _draw_cached(h, name, model, view)
+        if sel:
+            _draw_highlight(h, model, sel, view)
+        _project_labels(h, model, view, sel)
+    finally:
+        if wrapped:
             glPopMatrix()
+
+
+def draw_overlay(h, theme_color=None):
+    """2D labels and the scientific accuracy badge (drawn by Hologram's dashboard overlay pass)."""
+    ed = _editor(h)
+    name = h.shape_name if getattr(h, "mode", None) == "shape" else None
+    if ed is None or name not in MODELS:
+        return
+    for x, y, text in getattr(h, "_construction_labels", []):
+        h._draw_pill_label(x + 8, y - 10, text.upper())
+    model = ed.model_for(name)
+    if model.info is not None:
+        text = FIDELITY[model.info.fidelity]
+        h._draw_pill_label(h.width // 2 - h._pill_width(text) // 2, 92, text,
+                           accent=(0.3, 0.95, 0.5) if model.info.fidelity == "reference" else (1.0, 0.75, 0.25))
 
 
 # ---- Hologram integration ---------------------------------------------------------------------------------------------
 def load_construction(h, name="robot", assemble=True, keep_edits=False):
     """Shows a model through the normal shape mode (mirrors Hologram.load_shape). Returns False for unknown names.
-    assemble=False skips the part-by-part build and shows the finished model (it still materializes in).
+    assemble="cinematic" flies the parts into place. assemble=False skips the part-by-part build and shows the finished model (it still materializes in).
     Edits from an earlier session are discarded unless keep_edits=True; selection is always cleared."""
     name = _key(name)
     if name not in MODELS:
@@ -781,6 +1262,8 @@ def load_construction(h, name="robot", assemble=True, keep_edits=False):
         h.mode = "shape"
         h.shape_name = name
         h._construction_assemble = bool(assemble)
+        h._construction_style = "cinematic" if assemble == "cinematic" else "grow"
+        h._construction_labels = []
         h.mode_label = f"{name.upper()} CONSTRUCTION"
         h.selected_index = None
         ed = _editor(h)
@@ -804,6 +1287,9 @@ def install(hologram):
     hologram.load_construction = _load
     hologram.construction = ConstructionEditor(hologram)
     hologram._construction_lock = lock = threading.RLock()
+    overlays = getattr(hologram, "overlays", None)
+    if isinstance(overlays, list):
+        overlays.append(lambda color: draw_overlay(hologram, color))
     render = getattr(hologram, "render", None)
     if callable(render):
         def locked_render(*args, **kwargs):

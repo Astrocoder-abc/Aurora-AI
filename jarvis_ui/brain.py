@@ -277,6 +277,11 @@ _EDIT_SYS = ("You are a code editing engine. Given a file's full contents and an
              "updated file - no explanation, no markdown fences, no commentary.")
 
 
+def complete_scene(client, system, request):
+    """JSON scene description for construction_generator (data only; the caller validates it)."""
+    return _complete(client, system, request, CODE_TOKENS, effort="low")
+
+
 def strip_code_fences(text):
     text = text.strip()
     m = re.search(r"```[a-zA-Z0-9_+\-]*\n(.*?)\n?```", text, re.S)

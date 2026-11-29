@@ -22,7 +22,7 @@ import time
 
 import cv2
 import numpy as np
-from jarvis_ui import system_control as sc
+from jarvis_ui import code_security, system_control as sc
 from OpenGL.GL import (glBegin, glEnd, glVertex2f, glVertex3f, glPushMatrix, glPopMatrix, glScalef,
                        glColor4f, glLineWidth, GL_LINE_LOOP, GL_LINE_STRIP, GL_LINES)
 
@@ -637,6 +637,10 @@ def _sandbox_command(voice, speak, t):
         try:
             from jarvis_ui import brain
             code = brain.generate_code(voice.client, m.group(1).strip(), "python")
+            bad = _blocked_reason(voice.client, code, "python", "sandbox_test", m.group(1).strip())
+            if bad:
+                speak(f"I didn't run that because {bad[:150]}")
+                return True
             path, ok, out, err = sandbox_write_and_run("sandbox_test.py", code)
             voice._log(f"SANDBOX: ran {path} -> ok={ok}")
             speak(f"Ran it. Output: {out.strip()[:200] or 'no output'}" if ok else f"It errored: {err.strip()[:200]}")
@@ -665,24 +669,35 @@ _WRITE_DEBUG_RE = re.compile(r"(?:write|make|build) (?:and (?:test|debug|run) )?
 
 
 def _unsafe(text, lang="python"):
-    """Reason string if the text holds secrets, destructive intent or blocked Python constructs, else ''."""
+    """Local-only check: reason string if the text holds secrets, destructive intent or blocked constructs, else ''.
+    Fails closed: if the check itself breaks, the code is treated as unsafe."""
     try:
-        from jarvis_ui.aurora_plus import Guard
-        ok, why = Guard.text_ok(text)
-        if ok and lang == "python":
-            ok, why = Guard.python_ok(text, set())
-            if not ok and "third-party" in why:      # the sandbox may use installed packages
-                ok = True
-        return "" if ok else why
-    except Exception:
+        name = "check.js" if lang == "javascript" else "check.py"
+        for f in code_security.local_scan({name: text}, third_party="allow", core_change_authorized=True):
+            if f["severity"] == "block":
+                return f["detail"].split(": ", 1)[-1]
         return ""
+    except Exception as e:
+        return f"the security check failed ({type(e).__name__})"
+
+
+def _blocked_reason(client, code, lang, name, purpose):
+    """Local scan + GPT-OSS Safeguard review before generated code runs. '' only when APPROVED, else why not."""
+    try:
+        ext = ".js" if lang == "javascript" else ".py"
+        fname = name if os.path.splitext(name)[1] else name + ext
+        rv = code_security.vet_generated_code(client, purpose or f"sandbox script {name}", {fname: code},
+                                              third_party="allow", core_change_authorized=True)
+    except Exception as e:
+        return f"the security review failed ({type(e).__name__})"
+    return "" if rv.approved else rv.reason or rv.decision
 
 
 def debug_loop(client, code, goal="", name="debug_run", lang="python", rounds=MAX_FIX_ROUNDS):
     """Run code in the sandbox; on failure ask the model for a fix using the error. -> (code, ok, out, err, fixes)"""
     from jarvis_ui import brain
     for fixes in range(rounds + 1):
-        bad = _unsafe(code, lang)
+        bad = _blocked_reason(client, code, lang, name, goal)
         if bad:
             return code, False, "", f"blocked because {bad}", fixes
         _, ok, out, err = sandbox_write_and_run(name, code, lang)
@@ -707,6 +722,9 @@ def _debug_command(voice, speak, t):
             voice._log(f"SANDBOX: write+debug '{name}' ok={ok} fixes={fixes}")
             if ok:
                 path = sc.get_or_make_path(name, lang)
+                if code_security.is_protected(path):
+                    speak("That name is a protected Aurora file, so I didn't write it. Choose another name.")
+                    return True
                 sc.write_file_content(path, code)
                 voice._open_code(path, f"Done. {name} runs cleanly after {fixes} fix{'' if fixes == 1 else 'es'}. Opened it")
             else:
@@ -721,7 +739,9 @@ def _debug_command(voice, speak, t):
     if not path:
         return False                       # unknown file: let "debug this code" reach screen understanding
     lang = _LANG_OF_EXT.get(os.path.splitext(path)[1].lower())
-    if not lang:
+    if code_security.is_protected(path):
+        speak("That's a protected Aurora file. I won't rewrite it without your explicit authorization.")
+    elif not lang:
         speak("I can only run .py and .js files in the sandbox.")
     elif not voice.client:
         speak("I need the Groq API connected to debug code.")

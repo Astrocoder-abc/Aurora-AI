@@ -30,6 +30,7 @@ CPU_HIGH, CPU_WINDOW = 85.0, 6              # 6 samples x 5 s = 30 s sustained
 TEMP_LIMIT_C = 85.0
 DISK_DROP_BYTES, DISK_LOW_BYTES = 2 * GB, 5 * GB
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+NO_CENTER_CARD = {"cpu"}                    # alert kinds that never open the big center info card
 
 CRASH_CODES = {
     "0xc0000005": "an access violation (the program touched invalid memory)",
@@ -122,7 +123,7 @@ class SystemMonitor:
         self.h.log_event(f"MONITOR: {summary}")
         self.h.trigger_flash("thumbs_down", 0.8)
         if not self._quiet():
-            if getattr(self.h, "mode", "") in ("empty", "network"):
+            if kind not in NO_CENTER_CARD and getattr(self.h, "mode", "") in ("empty", "network"):
                 self.h.show_info_card("System alert: " + summary, explanation)
             self._say(f"Heads up. {summary}. {explanation}")
 

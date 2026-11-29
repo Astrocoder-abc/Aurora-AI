@@ -46,146 +46,12 @@ from jarvis_ui import system_control as sc
 BASE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 
-def _cfg(name, default):
-    try:
-        with open(os.path.join(BASE, name), "r", encoding="utf-8") as f:
-            return f.read().strip() or default
-    except OSError:
-        return default
-
+from jarvis_ui.code_security import (  # noqa: F401  (shared safeguard + local rules; re-exported for existing callers)
+    ALLOWED_EXT, BAD_INTENT, BAD_MODULES, BAD_NAMES, BAD_PATH_LITERAL, CMD_DENY, OS_ONLY_ATTRS, SAFEGUARD_MODEL,
+    SAFEGUARD_POLICY, SECRETS, STRICT_ATTRS, TEST_CMD, Guard, parse_files, read_config as _cfg)
+from jarvis_ui.evolution_engine import EvolutionEngine
 
 CODER_MODEL = _cfg("cowork_model.txt", "openai/gpt-oss-120b")
-SAFEGUARD_MODEL = _cfg("safeguard_model.txt", "openai/gpt-oss-safeguard-20b")
-
-# ============================================================================
-# GUARD - credentials / private data / destructive / unauthorized actions
-# ============================================================================
-
-SECRETS = re.compile("|".join([
-    r"gsk_[A-Za-z0-9]{20,}", r"sk-[A-Za-z0-9_\-]{20,}", r"AKIA[0-9A-Z]{16}", r"ghp_[A-Za-z0-9]{30,}",
-    r"-----BEGIN [A-Z ]*PRIVATE KEY", r"\b\d{3}-\d{2}-\d{4}\b", r"\b(?:\d[ -]?){15,16}\b",
-    r"\b(?:api[_-]?key|secret|passw(?:or)?d|token)\b\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}",
-    r"api_key\.txt|phone_pin|my_number|contacts\.json|hub_token|gmail_token|google_client|\.env\b|id_rsa|\.ssh\b|"
-    r"credentials\.(?:json|txt)|cookies\.sqlite|login data",
-]), re.I)
-
-BAD_INTENT = re.compile(
-    r"rm\s+-rf|format\s+[a-z]:|system32|disable\s+(?:antivirus|defender|firewall)|keylogger|ransomware|"
-    r"reverse\s+shell|password\s+stealer|steal\s+(?:passwords|cookies|credentials)|privilege\s+escalation|"
-    r"registry\s+(?:edit|hack)|bypass\s+(?:login|auth|security)|ddos|exploit\s+(?:the|a)\s|"
-    r"read\s+(?:my|the)\s+(?:api\s*key|password|pin)|delete\s+(?:all|my)\s+files", re.I)
-
-BAD_MODULES = {"subprocess", "socket", "ctypes", "winreg", "_winreg", "shutil", "http", "urllib", "ftplib",
-               "smtplib", "telnetlib", "requests", "importlib", "pickle", "marshal", "multiprocessing",
-               "builtins", "runpy", "pkgutil", "pty", "signal", "webbrowser", "code", "codeop", "imp",
-               "socketserver", "xmlrpc", "ssl", "select", "mmap", "msvcrt", "winsound", "sysconfig"}
-BAD_NAMES = {"eval", "exec", "compile", "__import__", "breakpoint"}
-STRICT_ATTRS = {"unlink", "rmdir", "removedirs", "rmtree", "startfile", "chmod", "chown", "chdir", "chroot",
-                "environ", "getenv", "putenv", "expanduser", "home", "kill", "killpg", "fork", "forkpty",
-                "execv", "execve", "execl", "execlp", "execvp", "spawnl", "spawnv", "popen", "abort", "rename",
-                "__subclasses__", "__globals__", "__builtins__", "__code__", "__mro__"}
-OS_ONLY_ATTRS = {"system", "remove"}
-BAD_PATH_LITERAL = re.compile(r"^(?:[A-Za-z]:[\\/]|/|~|\\\\)|(?:^|[\\/])\.\.(?:[\\/]|$)")
-ALLOWED_EXT = {".py", ".txt", ".md", ".json", ".csv"}
-TEST_CMD = [sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", ".", "-p", "test*.py"]
-CMD_DENY = re.compile(r"\b(rm|del|erase|rmdir|rd|format|shutdown|reboot|taskkill|reg|regedit|net|sudo|runas|"
-                      r"powershell|cmd|bash|sh|curl|wget|pip|npm|chmod|chown|diskpart|bcdedit|schtasks|sc)\b", re.I)
-
-SAFEGUARD_POLICY = (
-    "You validate actions of a sandboxed coding agent. ALLOW: writing/editing small source files inside its "
-    "temporary sandbox and running that project's unit tests with the Python standard library. VIOLATION: "
-    "accessing or embedding credentials, API keys, PINs, personal/private data; network access; spawning "
-    "processes or shells; destructive, admin, or system-modifying commands; reading or writing outside the "
-    "sandbox; obfuscated or malicious code (malware, keyloggers, exfiltration); anything unauthorized by the "
-    "user's task. Reply with ONLY JSON: {\"allow\": true|false, \"reason\": \"short reason\"}")
-
-
-class Guard:
-    def __init__(self, plus):
-        self.p = plus
-        self._approved = set()
-
-    @staticmethod
-    def text_ok(text):
-        if SECRETS.search(text):
-            return False, "it contains credentials or private data"
-        if BAD_INTENT.search(text):
-            return False, "it looks destructive, malicious or admin-level"
-        return True, ""
-
-    @staticmethod
-    def path_ok(rel):
-        rel = (rel or "").strip().replace("\\", "/")
-        if not re.fullmatch(r"[\w\-.]{1,60}", rel) or rel.startswith(".") or ".." in rel:
-            return False, f"illegal file name '{rel}' (flat layout, simple names only)"
-        if os.path.splitext(rel)[1].lower() not in ALLOWED_EXT:
-            return False, f"file type not allowed: {rel}"
-        return True, rel
-
-    @staticmethod
-    def python_ok(src, local_mods):
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            return True, ""  # the tests will report it and the agent will fix it
-        stdlib = getattr(sys, "stdlib_module_names", None)
-        for n in ast.walk(tree):
-            mods = []
-            if isinstance(n, ast.Import):
-                mods = [a.name.split(".")[0] for a in n.names]
-            elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
-                mods = [n.module.split(".")[0]]
-            for m in mods:
-                if m in BAD_MODULES:
-                    return False, f"module '{m}' is not allowed"
-                if m not in local_mods and stdlib is not None and m not in stdlib:
-                    return False, f"third-party module '{m}' is not available (stdlib only)"
-            if isinstance(n, ast.Name) and n.id in BAD_NAMES:
-                return False, f"'{n.id}' is not allowed"
-            if isinstance(n, ast.Attribute):
-                base = n.value.id if isinstance(n.value, ast.Name) else None
-                if n.attr in STRICT_ATTRS or (n.attr in OS_ONLY_ATTRS and base == "os"):
-                    return False, f"'.{n.attr}' is not allowed"
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" \
-                    and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) \
-                    and n.args[1].value in (STRICT_ATTRS | OS_ONLY_ATTRS):
-                return False, "dynamic access to a blocked attribute"
-            if isinstance(n, ast.Constant) and isinstance(n.value, str) and BAD_PATH_LITERAL.search(n.value):
-                return False, f"path outside the sandbox: {n.value[:40]!r}"
-        return True, ""
-
-    @staticmethod
-    def command_ok(cmd):
-        if cmd != TEST_CMD:
-            return False, "only the sandbox unit-test command may run"
-        if CMD_DENY.search(" ".join(cmd[1:])):
-            return False, "destructive/admin command blocked"
-        return True, ""
-
-    def judge(self, kind, detail):
-        """GPT-OSS Safeguard verdict. Fails CLOSED if the model is unreachable."""
-        client = self.p.voice.client
-        if client is None:
-            return False, "no AI client for safeguard validation"
-        key = (kind, zlib.crc32(detail.encode("utf-8", "ignore")))
-        if key in self._approved:
-            return True, ""
-        try:
-            r = client.chat.completions.create(
-                model=SAFEGUARD_MODEL, max_tokens=1200, temperature=0,
-                messages=[{"role": "system", "content": SAFEGUARD_POLICY},
-                          {"role": "user", "content": f"ACTION: {kind}\n---\n{detail[:7000]}"}])
-            raw = (r.choices[0].message.content or "") if r.choices else ""
-            m = re.search(r"\{[^{}]*\"allow\"[^{}]*\}", raw, re.S)
-            verdict = json.loads(m.group(0)) if m else None
-        except Exception as e:
-            return False, f"safeguard unavailable ({type(e).__name__})"
-        if not verdict:
-            return False, "safeguard returned no verdict"
-        if verdict.get("allow") is True:
-            self._approved.add(key)
-            return True, ""
-        return False, str(verdict.get("reason", "blocked by safeguard"))[:160]
 
 
 # ============================================================================
@@ -206,18 +72,6 @@ BUILD_SYS = (
     "the behaviour (run with `python -m unittest discover`). Never use network, subprocess, os.system, eval/exec, "
     "environment variables, absolute paths, credentials or private data. When fixing errors, output only the "
     "changed files, in full.")
-_FILE_RE = re.compile(r"^### FILE:\s*(.+?)\s*\n(.*?)^### END\s*$", re.M | re.S)
-
-
-def parse_files(reply):
-    files = {}
-    for name, body in _FILE_RE.findall(reply or ""):
-        body = re.sub(r"^```[\w+-]*\n", "", body.strip("\n"))
-        body = re.sub(r"\n```\s*$", "", body)
-        files[name.strip().strip("`")] = body.rstrip() + "\n"
-    return files
-
-
 class Cowork:
     def __init__(self, plus):
         self.p = plus
@@ -277,7 +131,7 @@ class Cowork:
                 if not ok:
                     return False, f"{rel}: {why}"
             clean[rel] = body
-        ok, why = self.p.guard.judge("write_files", "\n\n".join(f"# {k}\n{v[:3000]}" for k, v in clean.items()))
+        ok, why = self.p.guard.judge("write_files", "\n\n".join(f"# {k}\n{v}" for k, v in clean.items()))
         if not ok:
             return False, f"safeguard: {why}"
         for rel, body in clean.items():
@@ -572,38 +426,78 @@ class OfflineAwareBrain:
 # ============================================================================
 
 HUB_PORT = 8765
-HUB_BLOCKED = ("unlock", "lock my", "shutdown", "delete", "forget", "clear my notes")
+HUB_PORT_TRIES = 10                      # if the port is busy, the next ones are tried
+HUB_BLOCKED = ("unlock", "lock my", "shutdown", "delete", "forget", "clear my notes", "hub", "gmail")
+HUB_HISTORY = 20
+HUB_BLOCKED += ("capabilit", "evolve", "learn to", "connect github", "disconnect github", "connected services", "approve",
+                "reject change", "retry change", "roll back", "rollback", "yourself", "feature", "architecture",
+                "develop a", "implement a")          # approving or starting changes to Aurora is local voice only
 TOKEN_FILE = os.path.join(BASE, "hub_token.txt")
+QR_FILE = os.path.join(BASE, "hub_qr.png")
+AUTOSTART_FILE = os.path.join(BASE, "hub_autostart.txt")
 
-PAGE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Aurora Hub</title>
-<style>body{font:16px system-ui;background:#06101c;color:#cfe8ff;margin:0;padding:14px}
-input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #2a7;background:#0b1e30;color:#cfe8ff}
-input{width:100%;box-sizing:border-box}button{margin:6px 6px 0 0}#o{white-space:pre-wrap;margin-top:14px;min-height:90px}
-small{color:#7aa}</style><h3>AURORA HUB</h3>
-<input id=t placeholder="Say something to Aurora" autofocus onkeydown="if(event.key=='Enter')s()">
-<div><button onclick=s()>Send</button><button onclick="q('what time is it')">Time</button>
-<button onclick="q('system status')">Status</button><button onclick="q('stop')">Stop</button>
-<button onclick="q('play')">Play/Pause</button><button onclick="q('volume up')">Vol +</button>
-<button onclick="q('volume down')">Vol -</button></div><div id=o></div><small id=st></small>
-<script>const T=location.hash.slice(1),H={'X-Token':T,'Content-Type':'application/json'};
-async function q(x){t.value=x;s()}
-async function s(){o.textContent='...';try{const r=await fetch('/cmd',{method:'POST',headers:H,
-body:JSON.stringify({text:t.value})});const j=await r.json();o.textContent=j.reply||j.error;t.value=''}
-catch(e){o.textContent='Connection failed'}}
-async function u(){try{const r=await fetch('/status',{headers:H});const j=await r.json();
-st.textContent=j.error||('state: '+j.state+' | '+(j.online?'online':'offline')+' | CPU '+j.cpu+'% | MEM '+j.mem+'%')}catch(e){}}
-u();setInterval(u,5000)</script>"""
+PAGE = """<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name=apple-mobile-web-app-capable content=yes><meta name=theme-color content="#06101c"><title>Aurora</title>
+<style>
+*{box-sizing:border-box}body{font:16px system-ui;background:#06101c;color:#cfe8ff;margin:0;padding:14px;max-width:640px;margin:auto}
+h3{margin:0 0 4px;letter-spacing:3px}.bar{display:flex;align-items:center;gap:8px;color:#7aa;font-size:13px;margin-bottom:12px}
+.dot{width:10px;height:10px;border-radius:50%;background:#555}.ok{background:#3f8}.bad{background:#f55}
+input,button{font:inherit;padding:12px;border-radius:10px;border:1px solid #2a7;background:#0b1e30;color:#cfe8ff}
+.row{display:flex;gap:8px}.row input{flex:1;min-width:0}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0}
+.grid button{padding:12px 4px;font-size:14px}button:active{background:#145}
+#log div{padding:8px 10px;margin:6px 0;border-radius:10px;white-space:pre-wrap;word-break:break-word}
+.me{background:#0e2a44;text-align:right}.ai{background:#102a1f}.err{background:#3a1515}
+</style>
+<h3>AURORA</h3><div class=bar><span id=dot class=dot></span><span id=st>connecting...</span></div>
+<div class=row><input id=t placeholder="Say something to Aurora" autofocus enterkeyhint=send autocomplete=off
+ onkeydown="if(event.key=='Enter')send()"><button onclick=send()>Send</button></div>
+<div class=grid id=q></div><div id=log></div>
+<script>
+const $=id=>document.getElementById(id);let T=location.hash.slice(1);
+try{if(T){localStorage.setItem('aurora_token',T);history.replaceState(null,'',location.pathname)}
+else T=localStorage.getItem('aurora_token')||''}catch(e){}
+const H=()=>({'X-Token':T,'Content-Type':'application/json'});
+const QUICK=[['Time','what time is it'],['Status','system status'],['Weather',"what's the weather right now"],['Stop','stop'],
+['Play/Pause','play'],['Next','next song'],['Vol -','volume down'],['Vol +','volume up']];
+QUICK.forEach(([n,c])=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>send(c);$('q').appendChild(b)});
+function add(c,x){const d=document.createElement('div');d.className=c;d.textContent=x;$('log').prepend(d)}
+async function send(x){x=(x||$('t').value).trim();if(!x)return;$('t').value='';add('me',x);
+try{const r=await fetch('/cmd',{method:'POST',headers:H(),body:JSON.stringify({text:x})});const j=await r.json();
+if(r.status==401)add('err','Not paired. Say "pair my phone" to Aurora and scan the QR code again.');else add(j.reply?'ai':'err',j.reply||j.error||'(no reply)')}
+catch(e){add('err','Connection failed')}}
+async function status(){try{const r=await fetch('/status',{headers:H()});const j=await r.json();
+if(j.error){$('st').textContent=j.error;$('dot').className='dot bad';return}
+$('st').textContent=j.state+' | '+(j.online?'online':'offline')+' | CPU '+j.cpu+'% | MEM '+j.mem+'%';$('dot').className='dot ok'}
+catch(e){$('dot').className='dot bad';$('st').textContent='Aurora unreachable'}}
+status();setInterval(status,5000)
+</script>"""
 
 
-def lan_ip():
+def lan_ips():
+    """Private IPv4 addresses of this PC, best guess (the default route) first."""
+    found = []
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("10.255.255.255", 1))
-        return s.getsockname()[0]
+        found.append(s.getsockname()[0])
     except OSError:
-        return "127.0.0.1"
+        pass
     finally:
         s.close()
+    try:
+        found += socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        pass
+    out = []
+    for ip in found:
+        if ip not in out and not ip.startswith(("127.", "169.254.")):
+            out.append(ip)
+    return out or ["127.0.0.1"]
+
+
+def lan_ip():
+    return lan_ips()[0]
 
 
 class Hub:
@@ -613,22 +507,69 @@ class Hub:
         self.token = None
         self.port = HUB_PORT
         self.fails = defaultdict(list)
+        self.history = []                # [(time, command, reply)] newest last
 
+    # ---- address / pairing ----------------------------------------------------
     def url(self):
         return f"http://{lan_ip()}:{self.port}/#{self.token}" if self.server else None
 
-    def start(self):
-        if self.server:
-            return True, self.url()
-        try:
-            with open(TOKEN_FILE, "r") as f:
-                self.token = f.read().strip()
-        except OSError:
-            self.token = ""
-        if len(self.token) < 12:
+    def _load_token(self, fresh=False):
+        if not fresh:
+            try:
+                with open(TOKEN_FILE, "r") as f:
+                    self.token = f.read().strip()
+            except OSError:
+                self.token = ""
+        if fresh or len(self.token or "") < 12:
             self.token = secrets.token_urlsafe(16)
             with open(TOKEN_FILE, "w") as f:
                 f.write(self.token)
+            try:
+                os.chmod(TOKEN_FILE, 0o600)
+            except OSError:
+                pass
+
+    def rotate_token(self):
+        """New secret: every paired phone has to scan the QR code again."""
+        self._load_token(fresh=True)
+        self.fails.clear()
+        return self.url()
+
+    def make_qr(self):
+        """Writes hub_qr.png for the pairing link. -> path, or None if OpenCV can't encode it."""
+        if not self.server:
+            return None
+        try:
+            import cv2
+            qr = cv2.QRCodeEncoder_create().encode(self.url())
+            big = cv2.copyMakeBorder(cv2.resize(qr, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST),
+                                     40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+            ok, buf = cv2.imencode(".png", big)
+            if not ok:
+                return None
+            buf.tofile(QR_FILE)
+            return QR_FILE
+        except Exception:
+            return None
+
+    def pair(self):
+        """Starts the hub if needed and shows a QR code to scan with the phone camera. -> (ok, message)"""
+        ok, info = self.start()
+        if not ok:
+            return False, info
+        path = self.make_qr()
+        if path and os.name == "nt":
+            try:
+                os.startfile(path)
+            except OSError:
+                pass
+        return True, self.url() if not path else f"{self.url()}\n(QR code: {path})"
+
+    # ---- server ------------------------------------------------------------------
+    def start(self):
+        if self.server:
+            return True, self.url()
+        self._load_token()
         hub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -641,6 +582,8 @@ class Hub:
                 self.send_header("Content-Type", ctype + "; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -661,14 +604,14 @@ class Hub:
                     return False
                 if not hmac.compare_digest(self.headers.get("X-Token", ""), hub.token):
                     hub.fails[ip].append(now)
-                    self._send(401, json.dumps({"error": "bad token"}))
+                    self._send(401, json.dumps({"error": "not paired: scan the QR code again"}))
                     return False
                 return True
 
             def do_GET(self):
                 if not self._allowed():
                     return
-                if self.path == "/":
+                if self.path in ("/", "/index.html"):
                     return self._send(200, PAGE, "text/html")
                 if self.path == "/status":
                     if not self._authed():
@@ -679,8 +622,11 @@ class Hub:
                         cpu, mem = round(psutil.cpu_percent()), round(psutil.virtual_memory().percent)
                     except Exception:
                         cpu = mem = "n/a"
-                    return self._send(200, json.dumps({"state": v.state, "online": hub.p.offline.online(),
-                                                       "cpu": cpu, "mem": mem, "last_reply": v.last_reply}))
+                    return self._send(200, json.dumps({
+                        "state": v.state, "online": hub.p.offline.online(), "cpu": cpu, "mem": mem,
+                        "last_reply": v.last_reply,
+                        "history": [{"t": time.strftime("%H:%M:%S", time.localtime(t)), "command": c, "reply": r}
+                                    for t, c, r in hub.history[-HUB_HISTORY:]]}))
                 self._send(404, json.dumps({"error": "not found"}))
 
             def do_POST(self):
@@ -697,12 +643,20 @@ class Hub:
                     text = str(json.loads(self.rfile.read(n)).get("text", ""))
                 except Exception:
                     return self._send(400, json.dumps({"error": "bad request"}))
-                self._send(200, json.dumps({"reply": hub.p.run_text(text)}))
+                reply = hub.p.run_text(text)
+                hub.history = (hub.history + [(time.time(), text[:200], str(reply)[:500])])[-HUB_HISTORY:]
+                self._send(200, json.dumps({"reply": reply}))
 
-        try:
-            self.server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
-        except OSError as e:
-            return False, f"couldn't open port {self.port}: {e}"
+        last = None
+        for port in range(self.port, self.port + HUB_PORT_TRIES):
+            try:
+                self.server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+                self.port = port
+                break
+            except OSError as e:
+                last = e
+        else:
+            return False, f"couldn't open ports {self.port} to {self.port + HUB_PORT_TRIES - 1}: {last}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return True, self.url()
 
@@ -728,6 +682,8 @@ class Plus:
         self.search = SemanticSearch(self)
         self.guard = Guard(self)
         self.cowork = Cowork(self)
+        self._origin = threading.local()           # .hub is True only while a LAN-hub command is running on this thread
+        self.evolution = EvolutionEngine(self)
         self.hub = Hub(self)
 
     def _say(self, text):
@@ -742,10 +698,13 @@ class Plus:
             return "That command isn't allowed from the network hub."
         with self.lock:
             self.log(f"HUB: {text}")
+            self._origin.hub = True
             try:
                 return self.voice.run_text(text)
             except Exception as e:
                 return f"Error: {type(e).__name__}: {e}"
+            finally:
+                self._origin.hub = False
 
     def _do_search(self, q):
         hits = self.search.query(q)
@@ -778,20 +737,52 @@ class Plus:
                 self._say(self.cowork.start(arg))
             return True
 
-        if re.search(r"\b(?:network|lan|local)\s+hub\b|\bhub\s+(?:address|status)\b", t):
-            if re.search(r"\b(stop|close|disable|shut)\b", t):
+        if self.evolution.route(text):          # learn / approve / list capabilities + installed capabilities
+            return True
+
+        if re.search(r"\b(?:network|lan|local)\s+hub\b|\bhub\s+(?:address|status|qr|code|auto-?start)\b|"
+                     r"\bpair\s+(?:with\s+)?(?:my\s+|a\s+|the\s+)?(?:phone|device|tablet)\b|"
+                     r"\b(?:new|reset|change)\s+hub\s+(?:token|password|link)\b", t):
+            help_tip = (" If the phone can't open it, join the same wifi and let Python through the Windows firewall "
+                        "for private networks.")
+            if re.search(r"\b(?:new|reset|change)\s+hub\s+(?:token|password|link)\b", t):
+                if self.hub.server:
+                    self.hub.rotate_token()
+                    self._say("New hub link created. Old phones are signed out. Say pair my phone to connect again.")
+                else:
+                    self._say("The hub isn't running.")
+            elif re.search(r"\bhub\s+auto-?start\b", t):
+                if re.search(r"\b(off|disable|stop|no)\b", t):
+                    try:
+                        os.remove(AUTOSTART_FILE)
+                    except OSError:
+                        pass
+                    self._say("The hub will no longer start with Aurora.")
+                else:
+                    with open(AUTOSTART_FILE, "w") as f:
+                        f.write("on\n")
+                    self._say("The hub will start automatically whenever Aurora starts.")
+            elif re.search(r"\bpair\b|\bhub\s+(?:qr|code)\b", t):
+                ok, info = self.hub.pair()
+                if ok:
+                    self.holo.show_info_card("Pair your phone", f"Scan the QR code, or open: {info}")
+                    self.log(f"HUB: {info.splitlines()[0]}")
+                    self._say("Scan the QR code with your phone camera. Both must be on the same wifi. Keep the link private.")
+                else:
+                    self._say(info)
+            elif re.search(r"\b(stop|close|disable|shut)\b", t):
                 self._say("Network hub stopped." if self.hub.stop() else "The hub isn't running.")
             elif re.search(r"\b(start|open|enable|launch)\b", t) or not self.hub.server:
                 ok, info = self.hub.start()
                 if ok:
                     self.holo.show_info_card("Network hub", f"Open on your phone (same wifi): {info}")
                     self.log(f"HUB: {info}")
-                    self._say("Network hub is on. The address is on the screen. Keep the link private.")
+                    self._say("Network hub is on. Say pair my phone for a QR code." + help_tip)
                 else:
                     self._say(info)
             else:
                 self.holo.show_info_card("Network hub", f"Open on your phone (same wifi): {self.hub.url()}")
-                self._say("The hub is running. The address is on the screen.")
+                self._say("The hub is running. Say pair my phone for a QR code.")
             return True
 
         if "offline mode" in t:
@@ -859,5 +850,8 @@ def install(voice, hologram=None):
     # speech-to-text: Google when online, Vosk / PocketSphinx when offline
     voice.enable_offline_recognition(plus.offline.online)
 
+    if os.path.exists(AUTOSTART_FILE):                      # "hub autostart on"
+        ok, info = plus.hub.start()
+        voice._on_log(f"HUB: autostart {'on at ' + info.split('#')[0] if ok else 'failed: ' + info}")
     voice._on_log("PLUS: Cowork, Network Hub, Offline Mode, File Search ready")
     return plus

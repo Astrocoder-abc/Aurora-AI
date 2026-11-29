@@ -705,6 +705,7 @@ class Hologram:
         self._event_log_lock = threading.Lock()
         self.overlays = []          # callables(theme_color) drawn above the dashboard
         self.event_listeners = []   # callables(text) notified on every log_event
+        self.key_handlers = {}      # pygame key -> callable(), added by optional features
         self.hidden_panels = ()     # adaptive interface hides "system" / "log" / "readout"
         self.quiet_alerts = False   # True while presenting: monitor alerts stay silent
         self._last_time = time.time()
@@ -803,7 +804,9 @@ class Hologram:
             if event.type == pygame.QUIT:
                 self.should_quit = True
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_F11:
+                if event.key in getattr(self, "key_handlers", {}):
+                    self.key_handlers[event.key]()
+                elif event.key == pygame.K_F11:
                     self.toggle_fullscreen()
                 elif event.key == pygame.K_ESCAPE:
                     self.should_quit = True

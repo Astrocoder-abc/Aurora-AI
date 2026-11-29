@@ -932,6 +932,37 @@ class VoiceAssistant:
                 speak("Sorry, I hit an error looking at the camera.")
             return True
 
+        # emotion + liveness (emotion tracking is opt-in; a direct question samples the camera for about 2 seconds)
+        fid = self.face_id
+        emo = getattr(fid, "emotion", None)
+        if emo is not None and re.search(r"\b(?:emotion|expression|mood)s? (?:detection|tracking|recognition)\b", t):
+            off = bool(re.search(r"\b(?:off|stop|disable)\b", t))
+            emo.enabled = not off
+            speak("Emotion detection is off." if off else "Emotion detection is on. Your mood shows in the status panel.")
+            return True
+        if emo is not None and re.search(r"\bhow (?:do i look|am i feeling)\b|\bwhat(?:'s| is) my (?:mood|emotion|expression)\b|\bread my (?:mood|expression)\b", t):
+            if not emo.available:
+                speak("Expression recognition isn't ready. It downloads a small model on first use, so check the connection.")
+            else:
+                emo.sample(2.0)
+                time.sleep(2.0)
+                speak(emo.describe())
+            return True
+        if emo is not None and re.search(r"\bhow have i been (?:feeling|looking)\b", t):
+            speak(emo.history_summary())
+            return True
+        if emo is not None and re.search(r"\b(?:require|enable|disable|turn (?:on|off)) (?:face )?liveness\b", t):
+            fid.require_liveness = not re.search(r"\b(?:disable|off)\b", t)
+            speak("Liveness check on: I'll only greet faces that blink." if fid.require_liveness else "Liveness check off.")
+            return True
+        if emo is not None and re.search(r"\b(?:liveness check|verify (?:that )?i'?m (?:real|here|live))\b", t):
+            if not fid.liveness_available:
+                speak("Liveness needs the landmark model, which isn't loaded yet.")
+            else:
+                speak("Look at the camera and blink twice.")
+                speak("Verified, you're live." if fid.verify_live() else "I didn't see two blinks.")
+            return True
+
         # faces
         m = re.search(r"(?:remember|enroll) (?:my face )?as (\w+)|enroll me as (\w+)", t)
         if m:
@@ -959,8 +990,8 @@ class VoiceAssistant:
             elif not f.available:
                 speak("I can detect faces but not recognise them, because opencv-contrib's face module isn't loading. Reinstall it cleanly.")
             elif f.people:
-                dist = f" Last match distance was {f.last_distance:.0f}, threshold is {f.threshold:.0f}." if f.last_distance else ""
-                speak(f"Face recognition is working. Enrolled: {', '.join(f.people)}.{dist}")
+                dist = f" Last match distance was {f.last_distance:.0f}, limit is {f.limit:.0f}." if f.last_distance else ""
+                speak(f"Face recognition is working in {f.mode} mode. Enrolled: {', '.join(f.people)}.{dist}")
             else:
                 speak("Face recognition is working, but nobody's enrolled yet. Say 'remember my face as' and your name.")
             return True

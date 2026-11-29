@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -204,6 +205,9 @@ def disconnect():
 
 
 # ---- mail ------------------------------------------------------------------------
+MAIL_BODY_LIMIT = 12000   # characters of each message body kept for reading and summaries
+
+
 def _h(value):
     try:
         return str(make_header(decode_header(value or "")))
@@ -222,6 +226,20 @@ def _text(part):
     return ""
 
 
+def _html(part):
+    """Plain text from the first text/html part (used only when a message has no text/plain part)."""
+    data = part.get("body", {}).get("data")
+    if part.get("mimeType") == "text/html" and data:
+        raw = base64.urlsafe_b64decode(data + "==").decode("utf-8", "ignore")
+        raw = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw)
+        return re.sub(r"<[^>]+>", " ", raw).replace("&nbsp;", " ").replace("&amp;", "&")
+    for p in part.get("parts") or []:
+        t = _html(p)
+        if t:
+            return t
+    return ""
+
+
 def fetch_unread(limit=5):
     """Newest unread inbox messages (read-only; nothing is marked read). Same shape as the IMAP reader."""
     if not has("read"):
@@ -232,7 +250,7 @@ def fetch_unread(limit=5):
         msg = _api(f"messages/{m['id']}?format=full")
         hdr = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
         name, addr = parseaddr(hdr.get("from", ""))
-        body = " ".join(_text(msg.get("payload", {})).split())[:4000]
+        body = " ".join((_text(msg.get("payload", {})) or _html(msg.get("payload", {}))).split())[:MAIL_BODY_LIMIT]
         out.append({"from": _h(name) or addr, "address": addr, "subject": _h(hdr.get("subject")),
                     "date": hdr.get("date", ""), "body": body})
     return out

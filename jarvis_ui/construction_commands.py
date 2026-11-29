@@ -12,7 +12,11 @@ Layers
 Everything is plain Python state behind the editor's own lock; no OpenGL call is made here, so commands can arrive from
 the voice thread, the network hub or a worker without touching the render thread. A re-entrant lock serialises commands.
 
-Scope rules: commands only act while a construction model is displayed. Other hologram modes (atoms, orbits, labs,
+Stage 5 adds three groups: generation requests and settings (construction_generator), and scene commands (isolate,
+hide, explode, restore, labels, animation, inspection, relationships, accuracy). Generation phrases are matched narrowly
+so images, documents, sandboxes and the built-in Aurora displays keep their commands.
+
+Scope rules: apart from generation requests and settings, commands only act while a construction model is displayed. Other hologram modes (atoms, orbits, labs,
 presentations...) are never touched; their phrases fall through. Ambiguity is answered with a question, not a guess.
 """
 import difflib
@@ -21,6 +25,7 @@ import re
 import threading
 import time
 
+from jarvis_ui import construction_generator as cg
 from jarvis_ui import procedural_construction as pc
 
 NUM = r"\d+(?:\.\d+)?"
@@ -69,6 +74,7 @@ def normalize(text):
     t = re.sub(r"counter[- ]clockwise|anti[- ]clockwise", "counterclockwise", t)
     t = re.sub(r"[,;:!?\"]", " ", t).strip(" .")
     t = _LEAD.sub("", re.sub(r"\s+", " ", t))
+    t = re.sub(r"\bsolar panel(s?)\b", r"solar array\1", t)          # "panel" alone belongs to the dashboard
     return re.sub(r"\s+(?:please|for me|now)$", "", t).strip()
 
 
@@ -285,19 +291,168 @@ def _p_move(t, models):
             "amount": amount, "quality": q, "weak": True}
 
 
-_PARSERS = (_p_list, _p_undo, _p_reset, _p_deselect, _p_step, _p_switch, _p_show, _p_select, _p_scale, _p_rotate, _p_move)
+# ---------------------------------------------------------------- Stage 5: generation requests and settings
+_NOT_A_MODEL = re.compile(
+    r"\b(?:images?|pictures?|photos?|wallpaper|paintings?|drawings?|art|artwork|presentations?|slides?|deck|documents?|reports?|"
+    r"essays?|letters?|spreadsheets?|sheet|excel|code|scripts?|programs?|functions?|sketch|apps?|website|web ?page|workspace|"
+    r"project|flash ?cards?|quiz|vault|index|circuit|sandbox|skills?|files?|folders?|e-?mail|summary|passwords?|plans?|routine|"
+    r"schedule|lists?|playlist|timer|reminder|alarm|notes?|events?|meeting|calendar|story|poem|joke|name|ideas?|answer|response|"
+    r"reply|message|qr|goal|numbers?|sentence|paragraph|caption|title|tweet|recipe|automation|calculator|checker|game|bot|server|database|pendulum|projectile|"
+    r"eiffel|skyscraper|dna|double helix)\b")
+
+
+def _p_settings(t, models):
+    if re.fullmatch(r"(?:cancel|stop|abort)(?: the)?(?: model)? (?:generation|generating|building)", t):
+        return {"kind": "cancel_generation"}
+    if re.fullmatch(r"(?:generation|build) (?:status|progress)", t):
+        return {"kind": "generation_status"}
+    m = re.fullmatch(r"(?:(?:set|switch|change) )?(?:the )?generation mode(?: to)? (auto|automatic|procedural|ai)|"
+                     r"use (automatic|procedural|ai) generation", t)
+    if m:
+        mode = m.group(1) or m.group(2)
+        return {"kind": "setting", "name": "mode", "value": "auto" if mode == "automatic" else mode}
+    m = re.fullmatch(r"(?:(?:set|change) )?(?:the )?(?:model )?detail(?: level)?(?: to)? (low|medium|high|auto)|"
+                     r"(low|medium|high) detail(?: mode)?", t)
+    if m:
+        return {"kind": "setting", "name": "detail", "value": m.group(1) or m.group(2)}
+    m = re.fullmatch(r"(?:turn )?(?:the )?assembly animation (on|off)|(enable|disable|turn on|turn off)(?: the)? assembly "
+                     r"animation|(cinematic|instant) (?:assembly|appearance)(?: mode)?", t)
+    if m:
+        word = next(g for g in m.groups() if g)
+        return {"kind": "setting", "name": "assembly", "value": word in ("on", "enable", "turn on", "cinematic")}
+    m = re.fullmatch(r"(?:(enable|disable|turn on|turn off) )?low resource mode(?: (on|off))?", t)
+    if m:
+        return {"kind": "setting", "name": "low_resource",
+                "value": m.group(1) not in ("disable", "turn off") and m.group(2) != "off"}
+
+
+def _p_import(t, models):
+    m = re.fullmatch(r"(?:import|load)(?: the)?(?: 3d)? (?:model|asset)(?: file| called| named)? ([\w.-]+)|"
+                     r"(?:import|load) ([\w.-]+\.(?:glb|gltf))", t)
+    if m:
+        return {"kind": "import", "file": m.group(1) or m.group(2)}
+
+
+def _p_generate(t, models):
+    strong = re.fullmatch(r"(?:build|construct|generate)(?: me)? (.+)", t)
+    soft = re.fullmatch(r"(?:create|make|design)(?: me)? ((?:a|an) .+)", t)
+    shown = re.fullmatch(r"(?:show|display|visuali[sz]e)(?: me)? (?:(?:a|an|the) )?(?:(?:structure|3d model) of (.+)|"
+                         r"(.+?) for educational (?:visuali[sz]ation|purposes))", t)
+    m = strong or soft or shown
+    if not m:
+        return None
+    subject = cg.normalize_subject(next(g for g in m.groups() if g))
+    if (not subject or _NOT_A_MODEL.search(subject) or resolve_model(subject, set(pc.BUILTIN_MODELS))
+            or re.fullmatch(r"(?:it|that|this|them|one|more|everything)(?: .*)?", subject)
+            or (not shown and re.search(r"\bmolecules?$", subject) and not cg.match_template(subject))
+            or (not shown and re.fullmatch(r"(?:new )?(?:water |methane |ammonia |benzene |carbon dioxide )?molecule", subject))
+            or (subject.startswith("spring") or re.search(r"\bspring (?:with|constant)\b", subject))):
+        return None
+    if soft:
+        if re.search(r"\b(?:bigger|smaller|larger)$", subject):
+            return None
+        match = cg.match_template(subject)
+        if not (match and (match["exact"] or match["fallback"])) and \
+                not re.search(r"\b(?:3d|hologram|model|realistic looking)\b", subject):
+            return None
+    return {"kind": "generate", "subject": subject}
+
+
+# ---------------------------------------------------------------- Stage 5: scene commands
+_SCENE = (
+    ("explode", r"explode(?: (?:it|this|that|everything|view|the (?:assembly|model|whole thing)))?|disassemble"
+                r"(?: (?:it|everything|the (?:assembly|model)))?|take it apart|(?:show(?: me)? )?(?:an |the )?exploded view"),
+    ("collapse", r"(?:collapse|close|exit)(?: (?:it|the exploded view|exploded view|the assembly|the model))"),
+    ("restore", r"put (?:everything|it|them|(?:all )?the parts)(?: all)? back(?: together)?|"
+                r"reassemble(?: (?:it|everything|the (?:model|assembly)))?|restore(?: the)? assembly"),
+    ("replay", r"(?:replay|play|run)(?: the)? assembly(?: animation| sequence)?|assemble it"),
+    ("play", r"(?:play|start|resume)(?: the)? animations?"),
+    ("pause", r"(?:pause|stop|freeze)(?: the)? animations?"),
+    ("inspect", r"(?:start|begin|show)(?: me)?(?: the| a)?(?: rotating)? inspection(?: view| mode)?|inspect (?:it|the model)"),
+    ("stop_inspect", r"(?:stop|end|exit)(?: the)?(?: rotating)? inspection(?: view| mode)?|stop rotating"),
+    ("labels_on", r"show(?: me)?(?: the| all(?: the)?)? labels|label (?:the |all (?:the )?)?(?:parts|components)"),
+    ("labels_off", r"hide(?: the| all(?: the)?)? labels"),
+    ("show_all", r"(?:show|unhide)(?: me)? (?:everything|all(?: of)?(?: the)?(?: parts| components))(?: again)?|"
+                 r"exit isolation(?: mode)?|unhide all"),
+    ("accuracy", r"is (?:this|it|that|the model) (?:scientifically )?(?:accurate|real|to scale)|"
+                 r"how accurate is (?:this|it|that|the model)"),
+)
+
+
+def _p_scene(t, models):
+    for kind, pattern in _SCENE:
+        if re.fullmatch(pattern, t):
+            return {"kind": kind}
+    m = re.fullmatch(r"isolate (.+)|show(?: me)? (?:only|just) (.+)|show(?: me)? ((?:its|the models) .+)", t)
+    if m:
+        target = next(g for g in m.groups() if g)
+        return {"kind": "isolate", "target": target, "weak": bool(m.group(2)) and "its" not in target.split()}
+    m = re.fullmatch(r"unhide (.+)|show (.+) again", t)
+    if m:
+        return {"kind": "unhide", "target": m.group(1) or m.group(2), "weak": True}
+    m = re.fullmatch(r"hide (.+)", t)
+    if m:
+        return {"kind": "hide", "target": m.group(1), "weak": True}
+    m = re.fullmatch(r"what(?: is|s| are) (?:connected|attached|linked) to (.+)|"
+                     r"what (?:is|are) (.+?) (?:connected|attached|linked) to|"
+                     r"(?:explain|describe) (.+)|what does (.+?) do", t)
+    if m:
+        target = next(g for g in m.groups() if g)
+        if not re.fullmatch(r"(?:the |my )?(?:camera|scene|room|view)", target):        # the webcam feature's phrases
+            return {"kind": "relations", "target": target, "weak": True}
+
+
+_REQUESTS = (_p_settings, _p_import, _p_generate)    # handled even when no model is displayed
+_PARSERS = (_p_list, _p_undo, _p_reset, _p_deselect, _p_step, _p_switch, _p_scene, _p_show, _p_select, _p_scale,
+            _p_rotate, _p_move)
 
 
 def parse(text, models=()):
     """Spoken or typed text -> intent dict, or None when the phrase is not a construction command."""
     t = normalize(text)
-    if not t or _FOREIGN.search(t):
+    if not t:
+        return None
+    for fn in _REQUESTS:
+        intent = fn(t, models)
+        if intent:
+            return intent
+    if _FOREIGN.search(t):
         return None
     for fn in _PARSERS:
         intent = fn(t, models)
         if intent:
             return intent
     return None
+
+
+def _is_plural(phrase):
+    words = re.findall(r"[a-z]+", phrase)
+    return bool(words) and len(words[-1]) > 3 and words[-1].endswith("s") and not words[-1].endswith("ss")
+
+
+def resolve_targets(phrase, model):
+    """Component names meant by 'its suspension' / 'the front wheels' / 'the mast'. [] when nothing matches."""
+    names = [p.name for p in model.parts]
+    cleaned = _squash(re.sub(r"\b(?:the|a|an|its|models|of|my|all|only|just|components?|parts?|system|assembly)\b", " ", phrase))
+    query = set(_tokens(cleaned))
+    if not query:
+        return []
+    groups = {}
+    for p in model.parts:
+        if p.group:
+            groups.setdefault(p.group, []).append(p.name)
+    for group, members in groups.items():
+        if set(_tokens(group)) == query:
+            return members
+    kind, value = resolve_part(cleaned, names)
+    if kind == "part":
+        return [value]
+    if kind == "ask" and _is_plural(cleaned):
+        return value
+    partial = [members for group, members in groups.items() if query <= set(_tokens(group))]
+    if len(partial) == 1:
+        return partial[0]
+    return value if kind == "ask" else []
 
 
 # ============================================================================ execution
@@ -327,6 +482,10 @@ class ConstructionCommands:
         ed = getattr(self.h, "construction", None)
         return ed if isinstance(ed, pc.ConstructionEditor) else None
 
+    @property
+    def generator(self):
+        return cg.attach(self.h, self.v)
+
     def displayed(self):
         """Name of the construction model on screen, else None (other hologram modes are never ours)."""
         name = getattr(self.h, "shape_name", None)
@@ -353,6 +512,21 @@ class ConstructionCommands:
         k, ed = it["kind"], self.editor
         if k == "list":
             return "Available models: " + _or_join(pc.list_models()) + "."
+        if k == "generate":
+            self.pending = None
+            return self.generator.start(it["subject"])
+        if k == "import":
+            self.pending = None
+            return self.generator.start_import(it["file"])
+        if k == "cancel_generation":
+            return "Generation cancelled." if self.generator.cancel() else "Nothing is being generated."
+        if k == "generation_status":
+            job = self.generator.status
+            if job["state"] == "running":
+                return f"Generating {job['subject']}, {job['progress'] * 100:.0f} percent."
+            return "No generation is running." if job["state"] == "idle" else f"Last generation: {job['message']}."
+        if k == "setting":
+            return self._setting(it["name"], it["value"])
         if k == "show":
             return self._show(it["model"])
         if k == "switch":
@@ -368,7 +542,9 @@ class ConstructionCommands:
             other = resolve_model(it["target"], set(pc.list_models()))
             if other and other != name:
                 return f"The {other} isn't displayed."
-            return "Model reset." if ed.reset() else "Already original."
+            view_changed = ed.show_all()
+            view_changed = ed.explode(0.0) or view_changed
+            return "Model reset." if ed.reset() or view_changed else "Already original."
         if k == "reset_transform":
             return "Transform reset." if ed.reset_transform() else "Already at the default transform."
         if k == "deselect":
@@ -379,14 +555,91 @@ class ConstructionCommands:
             return f"{_label(part)} selected." if part else "Selection cleared."
         if k == "select":
             return self._select(it["target"], name)
-        return self._transform(it, name)
+        if k in ("move", "rotate", "scale"):
+            return self._transform(it, name)
+        return self._scene(it, name)
+
+    def _setting(self, setting, value):
+        g = self.generator
+        if setting == "mode":
+            g.set_mode(value)
+            return f"Generation mode {value}."
+        if setting == "detail":
+            g.set_detail(value)
+            return f"Detail level {value}."
+        if setting == "assembly":
+            g.assembly = value
+            return "Cinematic assembly on." if value else "Instant appearance on."
+        g.set_low_resource(value)
+        return f"Low resource mode {'on' if value else 'off'}."
+
+    def _scene(self, it, name):
+        ed, k = self.editor, it["kind"]
+        model = ed.model_for(name)
+        simple = {"explode": (lambda: ed.explode(1.0), "Exploding the assembly.", "It's already exploded."),
+                  "collapse": (lambda: ed.explode(0.0), "Closing the exploded view.", "It isn't exploded."),
+                  "restore": (ed.restore_assembly, "Assembly restored.", "It's already assembled."),
+                  "pause": (lambda: ed.set_animation(False), "Animation paused.", "It's already paused."),
+                  "play": (lambda: ed.set_animation(True), "Animation playing.", "It's already playing."),
+                  "inspect": (lambda: ed.set_inspection(True), "Starting inspection view.", "Already inspecting."),
+                  "stop_inspect": (lambda: ed.set_inspection(False), "Inspection stopped.", "Not inspecting."),
+                  "labels_on": (lambda: ed.set_labels(True), "Labels on.", "Labels are already on."),
+                  "labels_off": (lambda: ed.set_labels(False), "Labels off.", "Labels are already off."),
+                  "show_all": (ed.show_all, "Showing all components.", "Everything is already visible.")}
+        if k in simple:
+            action, done, unchanged = simple[k]
+            if k in ("play", "pause") and not any(p.anim for p in model.parts):
+                return "This model has no animation."
+            return done if action() else unchanged
+        if k == "replay":
+            self.h.load_construction(name, "cinematic", keep_edits=True)
+            return "Replaying assembly."
+        if k == "accuracy":
+            info = model.info
+            if info is None:
+                return "This built-in model is a stylised illustration."
+            return ". ".join(x.rstrip(".") for x in (pc.FIDELITY[info.fidelity].replace(" - ", ", "), info.summary,
+                                                     info.source) if x) + "."
+        targets = resolve_targets(it["target"], model)
+        if not targets:
+            return None if it["weak"] else "I couldn't identify that component."
+        label = _squash(re.sub(r"\b(?:the|its|models)\b", " ", it["target"]))
+        if k == "relations":
+            return self._relations(model, targets, label)
+        if k == "isolate":
+            ed.deselect_part()
+            return f"Showing the {label}." if ed.isolate(targets) else f"The {label} is already isolated."
+        hide = k == "hide"
+        ok = ed.set_hidden(targets, hide)
+        return (f"{'Hiding' if hide else 'Showing'} the {label}." if ok
+                else f"The {label} is already {'hidden' if hide else 'visible'}.")
+
+    def _relations(self, model, targets, label):
+        parts = [p for p in model.parts if p.name in targets]
+        if len(parts) > 1:
+            return f"The {label} has {len(parts)} components: " + ", ".join(p.name for p in parts[:6]) + "."
+        p = parts[0]
+        self.editor.select_part(p.name)
+        facts = [p.info.rstrip(".")] if p.info else []
+        if p.parent:
+            facts.append(f"it is attached to the {p.parent}")
+        children = [c.name for c in model.parts if c.parent.lower() == p.name.lower()]
+        if children:
+            facts.append("attached to it: " + ", ".join(children[:5]))
+        if p.group:
+            facts.append(f"it belongs to the {p.group} group")
+        return f"{_label(p.name)}. " + ". ".join(_label(f) for f in facts) + "." if facts \
+            else f"I have no relationship data for the {p.name}."
 
     def _show(self, model):
         load = getattr(self.h, "load_construction", None)
         if load is None:
             return "Construction models aren't available."
         self.pending = None
-        return f"{_label(model)} constructed." if load(model) else "I couldn't load that model."
+        generated = model not in pc.BUILTIN_MODELS and isinstance(getattr(self.h, "construction_generator", None),
+                                                                  cg.ConstructionGenerator)
+        ok = load(model, self.generator.assembly_style()) if generated else load(model)
+        return f"{_label(model)} constructed." if ok else "I couldn't load that model."
 
     def _switch(self, target):
         model = resolve_model(target, set(pc.list_models()))
@@ -457,6 +710,11 @@ class ConstructionCommands:
     def _transform(self, it, name):
         ed = self.editor
         kind, val, implicit = self._resolve_target(it["target"], name)
+        group = None
+        if kind == "none" or (kind == "ask" and _is_plural(it["target"])):
+            found = resolve_targets(it["target"], ed.model_for(name))
+            if len(found) > 1:
+                kind, val, group = "group", None, found
         if kind == "none":
             return None if it["weak"] else "I couldn't identify that component."
         if kind == "error":
@@ -465,6 +723,13 @@ class ConstructionCommands:
             return self._ask(val, it, name)
         part = val if kind == "part" else None
         label = ("selected component" if implicit else f"the {part}") if part else "the model"
+        if group:
+            label = "the " + _squash(re.sub(r"\b(?:the|its|all)\b", " ", it["target"]))
+
+        def edit_parts(method, *args):                 # one component (selected) or a whole group, one undo step
+            if group:
+                return getattr(ed, method)(*args, names=group)
+            return self._with_part(part, lambda: getattr(ed, method)(*args))
         k, ok, text = it["kind"], False, ""
         if k == "move":
             if it["dir"] is None:
@@ -474,14 +739,14 @@ class ConstructionCommands:
                 return "That distance is out of range."
             vec = tuple(c * amt for c in it["dir"])
             text = f"Moving {label} {_DIR_REPLY[it['dir']]}."
-            ok = self._with_part(part, lambda: ed.move_part(*vec)) if part else ed.move_model(*vec)
+            ok = edit_parts("move_part", *vec) if part or group else ed.move_model(*vec)
         elif k == "rotate":
             ang = it["angle"]
             if not math.isfinite(ang) or ang == 0 or abs(ang) > MAX_ANGLE:
                 return f"Angles must be between 1 and {MAX_ANGLE:g} degrees."
             vec = tuple(ang if a == it["axis"] else 0.0 for a in "xyz")
             text = f"Rotating {label} {abs(ang):g} degrees."
-            ok = self._with_part(part, lambda: ed.rotate_part(*vec)) if part else ed.rotate_model(*vec)
+            ok = edit_parts("rotate_part", *vec) if part or group else ed.rotate_model(*vec)
         else:
             f = it["factor"]
             if f is None:
@@ -489,7 +754,7 @@ class ConstructionCommands:
             if not math.isfinite(f) or not MIN_FACTOR <= f <= MAX_FACTOR:
                 return f"Scale must be between {MIN_FACTOR:g} and {MAX_FACTOR:g}."
             text = f"Making {label} {'bigger' if f > 1 else 'smaller'}."
-            ok = self._with_part(part, lambda: ed.resize_part(f)) if part else ed.scale_model(f, absolute=it["absolute"])
+            ok = edit_parts("resize_part", f) if part or group else ed.scale_model(f, absolute=it["absolute"])
         return text if ok else _fail_text(ed.last_error)
 
     def _with_part(self, part, action):
@@ -505,6 +770,7 @@ def handle_command(voice, text):
     cmds = getattr(voice, "_construction_commands", None)
     if cmds is None or cmds.h is not h:
         pc.install(h)                              # idempotent; main.py has normally done this already
+        cg.attach(h, voice)
         cmds = voice._construction_commands = ConstructionCommands(h, voice)
     reply = cmds.route(text)
     if reply is None:
